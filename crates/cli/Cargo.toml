@@ -14,7 +14,7 @@ default = ["gpu"]
 gpu = ["synarith/gpu"]
 
 [dependencies]
-synarith = { path = "../synarith", default-features = false }
+synarith = { path = "../synarith", default-features = false, features = ["export"] }
 clap.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

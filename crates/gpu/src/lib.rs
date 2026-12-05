@@ -49,19 +49,20 @@
 //! [`host_output`] and [`host_material`] plan all of this for a device's
 //! [`HostLimits`]: the shader, parameter bytes, buffer size, and each strip's
 //! uniform, workgroups, and readback size, so a host only runs the dispatches.
-//! The `device` feature (on by default) adds [`GpuRenderer`], which does all of this
-//! through its own wgpu device.
+//! The `device` feature (on by default, native only) adds [`GpuRenderer`], which does all
+//! of this on a wgpu device: its own ([`GpuRenderer::new`]) or a host's
+//! ([`GpuRenderer::from_device`]), such as the one a game renders with.
 #![deny(missing_docs)]
 mod host;
 mod shader;
 pub use host::*;
 use synarith_core::Program;
-#[cfg(feature = "device")]
+#[cfg(all(feature = "device", not(target_arch = "wasm32")))]
 use synarith_cpu::Pixel;
-#[cfg(feature = "device")]
+#[cfg(all(feature = "device", not(target_arch = "wasm32")))]
 use synarith_cpu::check_material;
 use synarith_cpu::{Mapping, MaterialArea, Region, RenderOptions};
-#[cfg(feature = "device")]
+#[cfg(all(feature = "device", not(target_arch = "wasm32")))]
 use wgpu::util::DeviceExt;
 
 /// Edge length of the square compute workgroups used by [`wgsl`] shaders.
@@ -185,12 +186,14 @@ pub fn parameter_data(program: &Program, options: &RenderOptions) -> Vec<[f32; 4
 /// Native compute device and synchronous render/readback executor.
 ///
 /// Calls on one renderer are serialized so device error scopes cannot
-/// interleave. No window or surface is needed.
-#[cfg(feature = "device")]
+/// interleave. Clones share the device and that serialization, so one device
+/// can render many documents. No window or surface is needed.
+#[cfg(all(feature = "device", not(target_arch = "wasm32")))]
+#[derive(Clone)]
 pub struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    execution: std::sync::Mutex<()>,
+    execution: std::sync::Arc<std::sync::Mutex<()>>,
     /// Selected adapter name and graphics backend, suitable for status messages.
     pub adapter_name: String,
 }
@@ -198,13 +201,13 @@ pub struct GpuRenderer {
 ///
 /// Keep it paired with the same [`Program`] and [`GpuRenderer`] used to compile
 /// it. Parameter overrides, time, seed, and sampling options may change.
-#[cfg(feature = "device")]
+#[cfg(all(feature = "device", not(target_arch = "wasm32")))]
 pub struct GpuProgram {
     pipeline: wgpu::ComputePipeline,
     output: String,
     material: bool,
 }
-#[cfg(feature = "device")]
+#[cfg(all(feature = "device", not(target_arch = "wasm32")))]
 impl GpuRenderer {
     /// Select a native adapter and request a compute device with baseline limits.
     ///
@@ -212,35 +215,62 @@ impl GpuRenderer {
     /// Returns an error when no compatible adapter is available or device creation fails.
     pub fn new() -> Result<Self, String> {
         pollster::block_on(async {
-            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+            let instance = wgpu::Instance::new(
+                wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+            );
             let adapter = instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface: None,
-                    force_fallback_adapter: false,
+                    ..Default::default()
                 })
                 .await
-                .ok_or("no compatible GPU adapter")?;
+                .map_err(|e| format!("no compatible GPU adapter: {e}"))?;
             let info = adapter.get_info();
             let (device, queue) = adapter
-                .request_device(
-                    &wgpu::DeviceDescriptor {
-                        label: Some("Synarith"),
-                        required_features: wgpu::Features::empty(),
-                        required_limits: wgpu::Limits::default(),
-                        memory_hints: wgpu::MemoryHints::MemoryUsage,
-                    },
-                    None,
-                )
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("Synarith"),
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    ..Default::default()
+                })
                 .await
                 .map_err(|e| format!("GPU device creation: {e}"))?;
-            Ok(Self {
-                device,
-                queue,
-                execution: std::sync::Mutex::new(()),
-                adapter_name: format!("{} ({:?})", info.name, info.backend),
-            })
+            Self::from_device(device, queue, format!("{} ({:?})", info.name, info.backend))
         })
+    }
+    /// Render on an existing device, such as the one a game renders with.
+    ///
+    /// `adapter_name` is only reported in status messages. Every pipeline and buffer is
+    /// created on `device`, so its `wgpu` must be the version this crate uses.
+    ///
+    /// # Errors
+    /// Returns an error when the device was created without compute shaders and
+    /// storage buffers (downlevel limits); render on the CPU there instead.
+    pub fn from_device(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_name: String,
+    ) -> Result<Self, String> {
+        let limits = device.limits();
+        if limits.max_compute_workgroups_per_dimension == 0
+            || limits.max_storage_buffers_per_shader_stage < 2
+            || limits.max_compute_invocations_per_workgroup < 64
+        {
+            return Err(format!("{adapter_name} has no compute shaders"));
+        }
+        Ok(Self {
+            device,
+            queue,
+            execution: std::sync::Arc::default(),
+            adapter_name,
+        })
+    }
+    /// The device this renderer dispatches on.
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+    /// The queue this renderer submits to.
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
     }
     fn scoped<T>(&self, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         // Error scopes belong to the device, so keep concurrent callers from interleaving them.
@@ -248,18 +278,18 @@ impl GpuRenderer {
             .execution
             .lock()
             .map_err(|_| "GPU execution lock poisoned")?;
-        for filter in [
+        let scopes = [
             wgpu::ErrorFilter::OutOfMemory,
             wgpu::ErrorFilter::Internal,
             wgpu::ErrorFilter::Validation,
-        ] {
-            self.device.push_error_scope(filter);
-        }
+        ]
+        .map(|filter| self.device.push_error_scope(filter));
         let result = action();
-        self.device.poll(wgpu::Maintain::Wait);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         let mut errors = Vec::new();
-        for _ in 0..3 {
-            if let Some(error) = pollster::block_on(self.device.pop_error_scope()) {
+        // Scopes pop innermost first.
+        for scope in scopes.into_iter().rev() {
+            if let Some(error) = pollster::block_on(scope.pop()) {
                 errors.push(error.to_string());
             }
         }
@@ -323,8 +353,8 @@ impl GpuRenderer {
                 .device
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: None,
-                    bind_group_layouts: &[&bindings],
-                    push_constant_ranges: &[],
+                    bind_group_layouts: &[Some(&bindings)],
+                    immediate_size: 0,
                 });
             let pipeline = self
                 .device
@@ -422,7 +452,7 @@ impl GpuRenderer {
             size[0].div_ceil(WORKGROUP_SIZE),
             size[1].div_ceil(WORKGROUP_SIZE),
         ];
-        if bytes > u64::from(limits.max_storage_buffer_binding_size)
+        if bytes > limits.max_storage_buffer_binding_size
             || bytes > limits.max_buffer_size
             || groups
                 .iter()
@@ -431,7 +461,7 @@ impl GpuRenderer {
             return Err("region exceeds GPU limits; render smaller tiles".into());
         }
         let parameters = parameter_data(program, options);
-        if parameters.len() as u64 * 16 > u64::from(limits.max_storage_buffer_binding_size) {
+        if parameters.len() as u64 * 16 > limits.max_storage_buffer_binding_size {
             return Err("parameters exceed GPU buffer limits".into());
         }
         self.scoped(|| {
@@ -494,7 +524,7 @@ impl GpuRenderer {
                 .map_async(wgpu::MapMode::Read, move |result| {
                     let _ = tx.send(result);
                 });
-            self.device.poll(wgpu::Maintain::Wait);
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
             rx.recv()
                 .map_err(|e| e.to_string())?
                 .map_err(|e| format!("GPU readback: {e}"))?;
@@ -502,7 +532,10 @@ impl GpuRenderer {
                 staging.unmap();
                 return Err("render cancelled".into());
             }
-            let data = staging.slice(..).get_mapped_range();
+            let data = staging
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|e| format!("GPU readback: {e}"))?;
             let mut pixels = Vec::new();
             pixels
                 .try_reserve_exact((bytes / 16) as usize)

@@ -978,8 +978,8 @@ pub fn parse(source: &str) -> Result<Document, Diagnostic> {
                 }
                 has_viewbox = true;
                 p.expect("(")?;
-                for j in 0..4 {
-                    doc.viewbox[j] = p.signed_number()?;
+                for (j, value) in doc.viewbox.iter_mut().enumerate() {
+                    *value = p.signed_number()?;
                     if j < 3 {
                         p.expect(",")?;
                     }

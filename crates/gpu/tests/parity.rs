@@ -433,8 +433,8 @@ fn run_host_plan(
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &[&layout],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
     });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: None,
@@ -496,8 +496,8 @@ fn run_host_plan(
         queue.submit(Some(encoder.finish()));
         let slice = staging.slice(0..strip.bytes);
         slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
-        device.poll(wgpu::Maintain::Wait);
-        let pixels = synarith_gpu::decode_pixels(&slice.get_mapped_range());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let pixels = synarith_gpu::decode_pixels(&slice.get_mapped_range().unwrap());
         staging.unmap();
         take(strip.region, pixels);
     }
@@ -510,13 +510,14 @@ fn host_plans_run_on_a_foreign_device() {
         return;
     }
     let (device, queue) = pollster::block_on(async {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions::default())
             .await
             .unwrap();
         adapter
-            .request_device(&wgpu::DeviceDescriptor::default(), None)
+            .request_device(&wgpu::DeviceDescriptor::default())
             .await
             .unwrap()
     });
@@ -563,6 +564,21 @@ material { albedo = mix(srgb("#203040"), srgb("#e0d0a0"), h); height = h * 0.01;
     let mut pixels = Vec::new();
     run_host_plan(&device, &queue, &plan, |_, part| pixels.extend(part));
     let expected = render(&program, &output).unwrap();
+    assert_eq!(pixels.len(), expected.len());
+    assert!(
+        pixels
+            .iter()
+            .flatten()
+            .zip(expected.iter().flatten())
+            .all(|(a, b)| (a - b).abs() <= 0.004)
+    );
+    // A renderer sharing the same device (and its clones) renders the same pixels.
+    let shared = GpuRenderer::from_device(device.clone(), queue.clone(), "shared".into()).unwrap();
+    let compiled = shared.compile(&program, "material.albedo").unwrap();
+    let clone = shared.clone();
+    let pixels = clone
+        .render_region(&program, &compiled, &output, output.full_region())
+        .unwrap();
     assert_eq!(pixels.len(), expected.len());
     assert!(
         pixels

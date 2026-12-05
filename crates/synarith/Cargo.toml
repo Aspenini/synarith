@@ -6,8 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["gpu"]
+default = ["gpu", "export"]
+# Native GPU rendering through wgpu (CPU only on wasm32).
 gpu = ["wgsl", "synarith-gpu/device"]
+# Still, animation and material export to PNG/JPEG/BMP/TGA/PPM files.
+export = ["dep:png", "dep:tempfile", "dep:image"]
 # WGSL shader generation and buffer layouts only, for hosts with their own GPU device.
 wgsl = ["dep:synarith-gpu"]
 
@@ -15,11 +18,22 @@ wgsl = ["dep:synarith-gpu"]
 synarith-core.workspace = true
 synarith-cpu.workspace = true
 synarith-gpu = { workspace = true, optional = true }
-png.workspace = true
+png = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+
+[dev-dependencies]
 tempfile.workspace = true
-image.workspace = true
 
 [[bench]]
 name = "render"
 harness = false
 
+
+[[test]]
+name = "exports"
+required-features = ["export"]
+
+[[test]]
+name = "material"
+required-features = ["export"]

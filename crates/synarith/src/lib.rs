@@ -105,13 +105,19 @@
 #![deny(missing_docs)]
 
 pub mod cli;
+#[cfg(feature = "export")]
 mod export;
+#[cfg(feature = "export")]
 pub use export::{ImageFormat, MaterialExport};
+#[cfg(feature = "export")]
 use std::{io::Write, path::Path};
 #[doc(inline)]
 pub use synarith_core::*;
 #[doc(inline)]
 pub use synarith_cpu::*;
+/// WGSL generation, host dispatch plans and (with `gpu`, natively) [`gpu::GpuRenderer`].
+#[cfg(feature = "wgsl")]
+pub use synarith_gpu as gpu;
 #[cfg(feature = "wgsl")]
 pub use synarith_gpu::{
     HostLimits, HostRender, HostStrip, WORKGROUP_SIZE, decode_pixels, host_material, host_output,
@@ -150,11 +156,11 @@ pub struct Renderer {
     warnings: Vec<String>,
     cpu: std::collections::BTreeMap<String, CpuProgram>,
     cpu_material: Option<CpuProgram>,
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     gpu: Option<synarith_gpu::GpuRenderer>,
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     compiled: std::collections::BTreeMap<String, synarith_gpu::GpuProgram>,
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     compiled_material: Option<synarith_gpu::GpuProgram>,
 }
 impl Renderer {
@@ -170,11 +176,11 @@ impl Renderer {
             warnings: Vec::new(),
             cpu: Default::default(),
             cpu_material: None,
-            #[cfg(feature = "gpu")]
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
             gpu: None,
-            #[cfg(feature = "gpu")]
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
             compiled: Default::default(),
-            #[cfg(feature = "gpu")]
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
             compiled_material: None,
         }
     }
@@ -188,11 +194,11 @@ impl Renderer {
         let mut renderer = Self::new(program);
         renderer.requested = backend;
         if backend != Backend::Cpu {
-            #[cfg(feature = "gpu")]
+            #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
             let result = synarith_gpu::GpuRenderer::new().map(|gpu| {
                 renderer.gpu = Some(gpu);
             });
-            #[cfg(not(feature = "gpu"))]
+            #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
             let result: Result<(), String> = Err("GPU support was disabled at build time".into());
             if let Err(reason) = result {
                 if backend == Backend::Gpu {
@@ -205,6 +211,16 @@ impl Renderer {
         }
         Ok(renderer)
     }
+    /// Create a renderer on an existing GPU renderer (sharing its device, see
+    /// [`gpu::GpuRenderer::from_device`]), falling back to the CPU for work the GPU
+    /// cannot do (f64 deep cameras).
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub fn with_gpu(program: Program, gpu: synarith_gpu::GpuRenderer) -> Self {
+        let mut renderer = Self::new(program);
+        renderer.requested = Backend::Auto;
+        renderer.gpu = Some(gpu);
+        renderer
+    }
     /// Inspect the graph, parameter definitions, and output names without mutating it.
     pub fn program(&self) -> &Program {
         &self.program
@@ -214,7 +230,7 @@ impl Renderer {
         if self.precise {
             return Backend::Cpu;
         }
-        #[cfg(feature = "gpu")]
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         if self.gpu.is_some() {
             return Backend::Gpu;
         }
@@ -225,7 +241,7 @@ impl Renderer {
         if self.precise {
             return "CPU · f64 deep camera".into();
         }
-        #[cfg(feature = "gpu")]
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         if let Some(gpu) = &self.gpu {
             return format!("GPU: {}", gpu.adapter_name);
         }
@@ -235,7 +251,7 @@ impl Renderer {
     pub fn take_warnings(&mut self) -> Vec<String> {
         std::mem::take(&mut self.warnings)
     }
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     fn gpu_region(
         &mut self,
         options: &RenderOptions,
@@ -274,7 +290,7 @@ impl Renderer {
             return Err("Deep cameras require CPU f64 arithmetic; select Auto or CPU".into());
         }
         self.precise = options.precise_viewport.is_some();
-        #[cfg(feature = "gpu")]
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         if !self.precise && self.gpu.is_some() {
             match self.gpu_region(options, region) {
                 Ok(pixels) => return Ok(pixels),
@@ -298,7 +314,7 @@ impl Renderer {
         }
         self.cpu[&options.output].render_region(&self.program, options, region)
     }
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     fn gpu_material(
         &mut self,
         options: &RenderOptions,
@@ -341,7 +357,7 @@ impl Renderer {
             return Err("render cancelled".into());
         }
         self.precise = false;
-        #[cfg(feature = "gpu")]
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         if self.gpu.is_some() {
             match self.gpu_material(options, region) {
                 Ok(planes) => return Ok(planes),
@@ -445,6 +461,7 @@ impl Renderer {
     /// renderer.export_png(&options, &path, false)?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
+    #[cfg(feature = "export")]
     pub fn export_png(
         &mut self,
         options: &RenderOptions,

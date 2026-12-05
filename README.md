@@ -164,7 +164,7 @@ cargo doc --workspace --no-deps --open
 
 The library entry point is `target/doc/synarith/index.html`, including the `format` guide and `cli` manual. Each public type, field, operation, and method is documented; examples are checked by `cargo test`. Missing public documentation and rustdoc warnings fail CI.
 
-The `synarith` crate provides parsing, compilation, parameter overrides, CPU/GPU rendering, cancellation, and PNG export. `Renderer::new(program)` uses CPU rendering; `Renderer::with_backend(program, Backend::Auto)` enables automatic backend selection. Set `default-features = false` on the library dependency to omit GPU support.
+The `synarith` crate provides parsing, compilation, parameter overrides, CPU/GPU rendering, cancellation, and PNG export. `Renderer::new(program)` uses CPU rendering; `Renderer::with_backend(program, Backend::Auto)` enables automatic backend selection. Default features are `gpu` (native wgpu compute; CPU only on wasm32) and `export` (PNG/JPEG/BMP/TGA/PPM files). Set `default-features = false` on the library dependency to omit both; enable `wgsl` alone to generate shaders and dispatch plans for a host's own device. Hosts that already own a wgpu device of the same version can share it: `GpuRenderer::from_device(device, queue, name)`, then `Renderer::with_gpu(program, gpu)`.
 
 CI artifacts include the generated reference at `target/doc/synarith/index.html` and the executables under `target/release/`.
 
