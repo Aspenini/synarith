@@ -314,3 +314,320 @@ group normal(height: float, strength: float = 1.0, epsilon: float = 0.001) -> co
 }
 
 group warp(source: float, displacement: vec2) -> float { return sample_at(source,p+displacement); }
+
+// ---------------------------------------------------------------------------
+// Derivative noise, Voronoi cells, and domain warping.
+// ---------------------------------------------------------------------------
+
+// The exact gradient of unfiltered `noise(q, seed)` (value noise), for analytic normals.
+fn std_noise_gradient(q: vec2, seed: int, stream: int) -> vec2 {
+    let cell = floor(q);
+    let f = q - cell;
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let du = f * f * (f * (f - 2.0) + 1.0) * 30.0;
+    let a = hash(cell, seed, stream);
+    let b = hash(cell + vec2(1,0), seed, stream);
+    let c = hash(cell + vec2(0,1), seed, stream);
+    let d = hash(cell + vec2(1,1), seed, stream);
+    let k = a - b - c + d;
+    return vec2(x(du) * ((b - a) + k * y(u)), y(du) * ((c - a) + k * x(u)));
+}
+fn noise_gradient(q: vec2, seed: int = 0) -> vec2 {
+    return std_noise_gradient(q, seed, 0);
+}
+fn std_fractal_gradient(q: vec2, octaves: int, lacunarity: float, gain: float, seed: int, width: float) -> vec2 {
+    var frequency = 1.0;
+    var amplitude = 1.0;
+    var total = vec2(0,0);
+    var weight = 0.0;
+    for octave in 0..12 {
+        if octave >= int(clamp(float(octaves),1.0,12.0)) { break; }
+        let band = 1.0 - smoothstep(0.25,0.75,width * frequency);
+        total += std_noise_gradient(q * frequency, seed, octave) * (band * amplitude * frequency);
+        weight += amplitude;
+        frequency *= clamp(abs(lacunarity),0.01,16.0);
+        amplitude *= clamp(gain,0.0,1.0);
+    }
+    return total / weight;
+}
+// The gradient of `fbm(q, ...)` with the same arguments, with respect to q. Multiply by
+// d(q)/d(p) and the height scale to get a material's `slope`.
+group fbm_gradient(q: vec2, octaves: int = 6, lacunarity: float = 2.0, gain: float = 0.5, seed: int = 0) -> vec2 {
+    return std_fractal_gradient(q,octaves,lacunarity,gain,seed,footprint(q));
+}
+// Voronoi cells: x = distance to the nearest feature point, y = a [0,1) id hash of
+// that cell, z = distance to the second nearest (z - x is small near cell borders).
+fn voronoi(q: vec2, seed: int = 0) -> vec3 {
+    let cell = floor(q);
+    let f = q - cell;
+    var first = 8.0;
+    var second = 8.0;
+    var id = 0.0;
+    for i in 0..9 {
+        let offset = vec2(float(i % 3) - 1.0, float(i / 3) - 1.0);
+        let at = cell + offset;
+        let delta = offset + vec2(hash(at, seed), hash(at, seed, 0, 1)) - f;
+        let d = length(delta);
+        if d < first {
+            second = first;
+            first = d;
+            id = hash(at, seed, 0, 2);
+        } else {
+            if d < second { second = d; }
+        }
+    }
+    return vec3(first, id, second);
+}
+// Displace q by a smooth vector noise field: `amount` units at most, features of
+// size 1/scale.
+group domain_warp(q: vec2, amount: float = 0.25, scale: float = 1.0, seed: int = 0) -> vec2 {
+    let s = q * scale;
+    let d = vec2(fbm(s, 4, 2.0, 0.5, seed), fbm(s + vec2(5.2, 1.3), 4, 2.0, 0.5, seed + 1));
+    return q + (d - vec2(0.5, 0.5)) * (2.0 * amount);
+}
+
+// ---------------------------------------------------------------------------
+// Surface layers. Use them inside `material { ... }` blocks with `layer NAME(...);`.
+// Generators set a complete surface; weathering layers modify the channels below.
+// p is in meters on the surface; height is in meters.
+// ---------------------------------------------------------------------------
+
+// Scale a color's RGB by k, keeping alpha.
+fn shade(c: color, k: float) -> color {
+    return rgba(red(c) * k, green(c) * k, blue(c) * k, alpha(c));
+}
+// Antialiasing width for edges at q: at least `minimum`, else one sample footprint.
+group std_edge(q: vec2, minimum: float) -> float {
+    return max(minimum, footprint(q));
+}
+
+// Running-bond brick wall.
+layer bricks(size: vec2 = vec2(0.215, 0.065), mortar: float = 0.01, tint: color = rgba(0.45, 0.17, 0.1), mortar_tint: color = rgba(0.56, 0.54, 0.5), variation: float = 0.25, seed: int = 11) {
+    let row = floor(y(p) / y(size));
+    let q = vec2(x(p) / x(size) + 0.5 * (row % 2.0), y(p) / y(size));
+    let cell = floor(q);
+    let f = q - cell;
+    let edge = min(min(x(f), 1.0 - x(f)) * x(size), min(y(f), 1.0 - y(f)) * y(size));
+    let aa = std_edge(p, 0.0015);
+    let joint = 1.0 - smoothstep(mortar * 0.5 - aa, mortar * 0.5 + aa, edge);
+    let grain = fbm(p * 60.0, 4, 2.0, 0.5, seed + 1);
+    let tone = 1.0 + (hash(cell, seed) - 0.5) * 2.0 * variation + (grain - 0.5) * 0.3;
+    albedo = mix(shade(tint, tone), shade(mortar_tint, 0.8 + 0.4 * grain), joint);
+    height = (1.0 - joint) * (0.006 + 0.002 * grain) - joint * 0.002;
+    roughness = mix(0.72 + 0.18 * grain, 0.95, joint);
+    occlusion = 1.0 - 0.45 * joint;
+    metallic = 0.0;
+}
+
+// Wooden floor or wall planks with staggered ends, grain, and growth rings.
+layer wood_planks(width: float = 0.14, length: float = 1.2, gap: float = 0.002, tint: color = rgba(0.42, 0.26, 0.13), seed: int = 21) {
+    let column = floor(x(p) / width);
+    let shift = hash(vec2(column, 0), seed) * length;
+    let along = (y(p) + shift) / length;
+    let board = vec2(column, floor(along));
+    let h = hash(board, seed, 1);
+    let u = x(p) / width - column;
+    let v = along - floor(along);
+    let edge = min(min(u, 1.0 - u) * width, min(v, 1.0 - v) * length);
+    let aa = std_edge(p, 0.001);
+    let seam = 1.0 - smoothstep(gap * 0.5 - aa, gap * 0.5 + aa, edge);
+    let figure = fbm(vec2(u * 2.0 + h * 37.0, y(p) * 0.35), 3, 2.0, 0.5, seed + 2);
+    let rings = fract(figure * 9.0 + u * 0.7);
+    let late = smoothstep(0.55, 0.95, rings);
+    let streak = fbm(vec2(u * 40.0 + h * 11.0, y(p) * 1.5), 4, 2.0, 0.5, seed + 3);
+    let tone = (0.85 + 0.3 * h) * (1.0 - 0.28 * late) * (0.9 + 0.2 * streak);
+    albedo = mix(shade(tint, tone), shade(tint, 0.2), seam);
+    height = (1.0 - seam) * (0.003 + 0.0004 * streak - 0.0003 * late) - seam * 0.002;
+    roughness = 0.55 + 0.2 * late + 0.1 * streak;
+    occlusion = 1.0 - 0.6 * seam;
+    metallic = 0.0;
+}
+
+// Cast concrete: low-frequency blotches, fine aggregate, and pores.
+layer concrete(tint: color = rgba(0.5, 0.49, 0.46), pores: float = 0.5, seed: int = 41) {
+    let blotch = fbm(p * 1.5, 5, 2.0, 0.5, seed);
+    let fine = fbm(p * 40.0, 4, 2.0, 0.55, seed + 1);
+    let cells = voronoi(p * 90.0, seed + 2);
+    let pore = (1.0 - smoothstep(0.0, 0.12, x(cells))) * step(1.0 - clamp(pores, 0.0, 1.0) * 0.35, y(cells));
+    albedo = shade(tint, (0.8 + 0.35 * blotch) * (0.9 + 0.2 * fine) * (1.0 - 0.5 * pore));
+    height = 0.0015 * fine - 0.0015 * pore;
+    roughness = 0.8 + 0.12 * fine;
+    occlusion = 1.0 - 0.6 * pore;
+    metallic = 0.0;
+}
+
+// Road asphalt: dark binder with exposed light aggregate.
+layer asphalt(tint: color = rgba(0.07, 0.07, 0.075), aggregate: color = rgba(0.42, 0.4, 0.37), wear: float = 0.3, seed: int = 51) {
+    let stones = voronoi(p * 70.0, seed);
+    let stone = (1.0 - smoothstep(0.25, 0.45, x(stones))) * step(1.0 - 0.35 - clamp(wear, 0.0, 1.0) * 0.3, y(stones));
+    let blotch = fbm(p * 0.8, 4, 2.0, 0.5, seed + 1);
+    let fine = fbm(p * 120.0, 3, 2.0, 0.5, seed + 2);
+    albedo = mix(shade(tint, 0.8 + 0.5 * blotch * wear + 0.2 * fine), shade(aggregate, 0.7 + 0.6 * y(stones)), stone * 0.8);
+    height = 0.002 * stone * (1.0 - x(stones)) + 0.0005 * fine;
+    roughness = mix(0.88, 0.7, stone);
+    occlusion = 0.85 + 0.15 * stone;
+    metallic = 0.0;
+}
+
+// Loose gravel: rounded stones of varied tone over dark gaps.
+layer gravel(size: float = 0.03, tint: color = rgba(0.5, 0.47, 0.42), seed: int = 61) {
+    let cells = voronoi(p / size, seed);
+    let border = z(cells) - x(cells);
+    let dome = clamp(border * 2.5, 0.0, 1.0);
+    let tone = 0.55 + 0.7 * y(cells);
+    let speck = fbm(p / size * 6.0, 3, 2.0, 0.5, seed + 1);
+    albedo = shade(mix(tint, rgba(0.38, 0.33, 0.27), hash(vec2(y(cells), 1), seed)), tone * (0.85 + 0.3 * speck) * (0.35 + 0.65 * dome));
+    height = size * 0.45 * sqrt(dome);
+    roughness = 0.7 + 0.25 * speck;
+    occlusion = 0.3 + 0.7 * dome;
+    metallic = 0.0;
+}
+
+// Bare rock: ridged relief, cracks, and mineral banding.
+layer rock(scale: float = 1.0, tint: color = rgba(0.42, 0.4, 0.37), seed: int = 71) {
+    let q = p * scale;
+    let relief = ridged(q * 2.0, 6, 2.0, 0.5, seed);
+    let cracks = voronoi(q * 3.0, seed + 1);
+    let crack = 1.0 - smoothstep(0.0, 0.04, z(cracks) - x(cracks));
+    let band = fbm(vec2(x(q) * 0.3, y(q) * 4.0), 3, 2.0, 0.5, seed + 2);
+    let fine = fbm(q * 30.0, 4, 2.0, 0.5, seed + 3);
+    albedo = shade(tint, (0.75 + 0.4 * band) * (0.85 + 0.3 * fine) * (1.0 - 0.6 * crack));
+    height = (0.08 * relief + 0.004 * fine - 0.015 * crack) / max(scale, 0.0001);
+    roughness = 0.75 + 0.2 * fine;
+    occlusion = 1.0 - 0.5 * crack - 0.2 * (1.0 - relief);
+    metallic = 0.0;
+}
+
+// Brushed or worn metal.
+layer metal(tint: color = rgba(0.62, 0.62, 0.6), brushed: float = 1.0, roughness_base: float = 0.3, seed: int = 81) {
+    let streak = fbm(vec2(x(p) * 400.0, y(p) * 3.0), 4, 2.0, 0.5, seed);
+    let smudge = fbm(p * 3.0, 4, 2.0, 0.5, seed + 1);
+    let b = clamp(brushed, 0.0, 1.0);
+    albedo = shade(tint, 0.92 + 0.1 * (streak - 0.5) * b + 0.08 * (smudge - 0.5));
+    height = 0.00003 * streak * b;
+    roughness = clamp(roughness_base + 0.15 * (streak - 0.5) * b + 0.15 * (smudge - 0.5), 0.04, 1.0);
+    metallic = 1.0;
+    occlusion = 1.0;
+}
+
+// Dry soil with clods and small stones.
+layer soil(tint: color = rgba(0.3, 0.22, 0.15), seed: int = 91) {
+    let clods = voronoi(p * 25.0, seed);
+    let lump = clamp((z(clods) - x(clods)) * 3.0, 0.0, 1.0);
+    let base = fbm(p * 2.0, 5, 2.0, 0.5, seed + 1);
+    let fine = fbm(p * 80.0, 3, 2.0, 0.5, seed + 2);
+    let pebbles = voronoi(p * 60.0, seed + 3);
+    let pebble = (1.0 - smoothstep(0.2, 0.3, x(pebbles))) * step(0.9, y(pebbles));
+    albedo = mix(shade(tint, (0.75 + 0.4 * base) * (0.85 + 0.3 * fine) * (0.7 + 0.3 * lump)), rgba(0.45, 0.43, 0.4), pebble);
+    height = 0.006 * lump + 0.002 * base + 0.003 * pebble;
+    roughness = 0.9 + 0.08 * fine;
+    occlusion = 0.6 + 0.4 * lump;
+    metallic = 0.0;
+}
+
+// Wet mud with standing water in its low areas.
+layer mud(tint: color = rgba(0.2, 0.15, 0.1), water: float = 0.4, seed: int = 101) {
+    let relief = fbm(p * 1.2, 5, 2.0, 0.5, seed);
+    let fine = fbm(p * 30.0, 4, 2.0, 0.5, seed + 1);
+    let surface = 0.03 * relief + 0.003 * fine;
+    let level = 0.03 * clamp(water, 0.0, 1.0) * 0.8;
+    let pool = smoothstep(level + 0.002, level - 0.002, surface);
+    albedo = shade(tint, (0.8 + 0.3 * fine) * (1.0 - 0.35 * pool));
+    height = max(surface, level * pool);
+    roughness = mix(0.55 + 0.2 * fine, 0.03, pool);
+    specular = 0.5;
+    occlusion = 1.0 - 0.3 * (1.0 - relief);
+    metallic = 0.0;
+}
+
+// Leaf litter: overlapping leaves in autumn colors.
+layer leaves(size: float = 0.06, seed: int = 111) {
+    let cells = voronoi(p / size, seed);
+    let border = z(cells) - x(cells);
+    let leaf = smoothstep(0.02, 0.12, border);
+    let pick = y(cells);
+    let color = mix(mix(rgba(0.55, 0.32, 0.08), rgba(0.35, 0.12, 0.05), smoothstep(0.3, 0.6, pick)), rgba(0.45, 0.4, 0.12), smoothstep(0.75, 0.95, pick));
+    let vein = fbm(p / size * 8.0, 3, 2.0, 0.5, seed + 1);
+    albedo = shade(color, (0.5 + 0.5 * leaf) * (0.85 + 0.3 * vein));
+    height = size * 0.08 * leaf * (0.5 + 0.5 * hash(vec2(pick, 3), seed));
+    roughness = 0.65 + 0.2 * vein;
+    subsurface = 0.3 * leaf;
+    subsurface_color = rgba(0.6, 0.35, 0.05);
+    occlusion = 0.4 + 0.6 * leaf;
+    metallic = 0.0;
+}
+
+// Lime plaster or stucco.
+layer plaster(tint: color = rgba(0.78, 0.75, 0.68), seed: int = 121) {
+    let trowel = fbm(p * 3.0, 5, 2.0, 0.5, seed);
+    let grain = fbm(p * 150.0, 3, 2.0, 0.5, seed + 1);
+    albedo = shade(tint, (0.9 + 0.15 * trowel) * (0.95 + 0.1 * grain));
+    height = 0.0015 * trowel + 0.0002 * grain;
+    roughness = 0.85 + 0.1 * grain;
+    occlusion = 1.0;
+    metallic = 0.0;
+}
+
+// Weathering: darken porous surfaces, smooth them, and pool water below `level`.
+layer wet(amount: float = 0.5, puddles: float = 0.0, level: float = 0.0) {
+    let w = clamp(amount, 0.0, 1.0);
+    let pool = smoothstep(level + 0.002, level - 0.002, below_height) * clamp(puddles, 0.0, 1.0);
+    albedo = shade(below_albedo, 1.0 - 0.45 * w * (1.0 - 0.5 * pool));
+    roughness = mix(below_roughness, 0.05, max(w * 0.75, pool));
+    height = mix(below_height, max(below_height, level), pool);
+    specular = mix(below_specular, 0.5, max(w, pool));
+}
+
+// Weathering: moss on upward-facing, occluded areas.
+layer moss(coverage: float = 0.4, tint: color = rgba(0.16, 0.25, 0.07), scale: float = 6.0, seed: int = 131) {
+    let n = fbm(p * scale, 5, 2.0, 0.5, seed);
+    let c = clamp(coverage, 0.0, 1.0);
+    mask = smoothstep(1.0 - c, 1.1 - c, n + (1.0 - below_occlusion) * 0.4);
+    let fine = fbm(p * scale * 12.0, 3, 2.0, 0.5, seed + 1);
+    albedo = shade(tint, 0.7 + 0.6 * fine);
+    roughness = 0.92;
+    height = below_height + 0.003 * fine;
+    height_blend = 0.002;
+    subsurface = 0.2;
+}
+
+// Weathering: dirt settling into crevices and low areas.
+layer dirt(amount: float = 0.5, tint: color = rgba(0.22, 0.17, 0.12), seed: int = 141) {
+    let n = fbm(p * 4.0, 4, 2.0, 0.5, seed);
+    mask = clamp((1.0 - below_occlusion) * 1.5 * amount + (n - 0.5) * amount + amount * 0.3 - 0.15, 0.0, 1.0);
+    albedo = shade(tint, 0.8 + 0.4 * n);
+    roughness = 0.95;
+}
+
+// Weathering: rust patches on metal.
+layer rust(amount: float = 0.4, scale: float = 4.0, seed: int = 151) {
+    let n = fbm(p * scale, 6, 2.0, 0.55, seed);
+    let a = clamp(amount, 0.0, 1.0);
+    mask = smoothstep(1.0 - a, 1.08 - a, n + (1.0 - below_occlusion) * 0.3);
+    let fine = fbm(p * scale * 20.0, 3, 2.0, 0.5, seed + 1);
+    albedo = mix(rgba(0.36, 0.13, 0.05), rgba(0.55, 0.27, 0.08), fine);
+    roughness = 0.85 + 0.1 * fine;
+    metallic = 0.1;
+    height = below_height + 0.0004 * fine;
+}
+
+// ---------------------------------------------------------------------------
+// Height-map features. Apply them to a height field with the distance to a
+// path (see `path`, `bezier`, and `std_segment`), in document units.
+// ---------------------------------------------------------------------------
+
+// Cut a channel `depth` deep and `width` wide along a path, with smooth banks.
+fn carve(height: float, distance: float, width: float = 4.0, depth: float = 2.0, bank: float = 3.0) -> float {
+    let w = 1.0 - smoothstep(width * 0.5, width * 0.5 + max(bank, 0.0001), abs(distance));
+    return height - depth * w;
+}
+// Flatten a height field toward `level` within `width` of a path (roads, rail beds),
+// blending back to the natural height over `falloff`.
+fn flatten(height: float, level: float, distance: float, width: float = 6.0, falloff: float = 4.0) -> float {
+    let w = 1.0 - smoothstep(width * 0.5, width * 0.5 + max(falloff, 0.0001), abs(distance));
+    return mix(height, level, w);
+}
+// Distance from q to the polyline a-b-c-d (an open path), for roads and rivers.
+fn polyline(q: vec2, a: vec2, b: vec2, c: vec2, d: vec2) -> float {
+    return min(min(std_segment(q, a, b), std_segment(q, b, c)), std_segment(q, c, d));
+}

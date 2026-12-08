@@ -35,6 +35,7 @@
 //! inspect graph fields without introducing invalid node indices or cycles.
 #![deny(missing_docs)]
 
+pub mod analysis;
 mod compiler;
 mod execution;
 pub mod format;
@@ -43,6 +44,7 @@ mod material;
 mod registry;
 mod standard;
 
+pub use analysis::Dependencies;
 pub use compiler::*;
 pub use execution::*;
 pub use language::*;

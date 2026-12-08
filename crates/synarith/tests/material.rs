@@ -41,7 +41,7 @@ fn max_difference(a: &[Pixel], b: &[Pixel]) -> f32 {
 fn material_channels_compile_to_typed_outputs() {
     let program = load(TILES).unwrap();
     let material = program.material.as_ref().unwrap();
-    assert_eq!(material.channels, Channel::ALL.to_vec());
+    assert_eq!(material.channels, Channel::CORE.to_vec());
     assert!(program.tile);
     assert_eq!(
         program.output_kind("material.albedo").unwrap(),

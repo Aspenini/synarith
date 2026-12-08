@@ -155,13 +155,13 @@ pub struct Renderer {
     precise: bool,
     warnings: Vec<String>,
     cpu: std::collections::BTreeMap<String, CpuProgram>,
-    cpu_material: Option<CpuProgram>,
+    cpu_material: std::collections::BTreeMap<String, CpuProgram>,
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     gpu: Option<synarith_gpu::GpuRenderer>,
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     compiled: std::collections::BTreeMap<String, synarith_gpu::GpuProgram>,
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    compiled_material: Option<synarith_gpu::GpuProgram>,
+    compiled_material: std::collections::BTreeMap<String, synarith_gpu::GpuProgram>,
 }
 impl Renderer {
     /// Create a CPU renderer without initializing graphics.
@@ -175,13 +175,13 @@ impl Renderer {
             precise: false,
             warnings: Vec::new(),
             cpu: Default::default(),
-            cpu_material: None,
+            cpu_material: Default::default(),
             #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
             gpu: None,
             #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
             compiled: Default::default(),
             #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-            compiled_material: None,
+            compiled_material: Default::default(),
         }
     }
     /// Create a renderer with the requested backend policy.
@@ -220,6 +220,22 @@ impl Renderer {
         renderer.requested = Backend::Auto;
         renderer.gpu = Some(gpu);
         renderer
+    }
+    // Whether any of these outputs needs a CPU-only operation (`sample_raster`).
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    fn cpu_only(&self, outputs: &[String]) -> bool {
+        outputs.iter().any(|o| {
+            self.program
+                .dependencies(o)
+                .is_ok_and(|d| !d.rasters.is_empty())
+        })
+    }
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    fn material_cpu_only(&self, options: &RenderOptions) -> bool {
+        options.material(&self.program).is_ok_and(|m| {
+            let outputs: Vec<String> = m.evaluated().iter().map(|c| m.output(*c)).collect();
+            self.cpu_only(&outputs)
+        })
     }
     /// Inspect the graph, parameter definitions, and output names without mutating it.
     pub fn program(&self) -> &Program {
@@ -291,7 +307,7 @@ impl Renderer {
         }
         self.precise = options.precise_viewport.is_some();
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-        if !self.precise && self.gpu.is_some() {
+        if !self.precise && self.gpu.is_some() && !self.cpu_only(std::slice::from_ref(&options.output)) {
             match self.gpu_region(options, region) {
                 Ok(pixels) => return Ok(pixels),
                 Err(reason) => {
@@ -300,7 +316,7 @@ impl Renderer {
                     }
                     self.gpu = None;
                     self.compiled.clear();
-                    self.compiled_material = None;
+                    self.compiled_material.clear();
                     self.warnings
                         .push(format!("GPU rendering failed; using CPU: {reason}"));
                 }
@@ -321,10 +337,12 @@ impl Renderer {
         region: Region,
     ) -> Result<Vec<Pixel>, String> {
         let gpu = self.gpu.as_ref().ok_or("GPU unavailable")?;
-        if self.compiled_material.is_none() {
-            self.compiled_material = Some(gpu.compile_material(&self.program)?);
+        if !self.compiled_material.contains_key(&options.material) {
+            let compiled = gpu.compile_named_material(&self.program, &options.material)?;
+            self.compiled_material
+                .insert(options.material.clone(), compiled);
         }
-        let compiled = self.compiled_material.as_ref().expect("compiled above");
+        let compiled = &self.compiled_material[&options.material];
         gpu.render_material_planes(&self.program, compiled, options, region)
     }
     /// Render every channel of a material region, including the derived normal.
@@ -358,7 +376,7 @@ impl Renderer {
         }
         self.precise = false;
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-        if self.gpu.is_some() {
+        if self.gpu.is_some() && !self.material_cpu_only(options) {
             match self.gpu_material(options, region) {
                 Ok(planes) => return Ok(planes),
                 Err(reason) => {
@@ -367,19 +385,17 @@ impl Renderer {
                     }
                     self.gpu = None;
                     self.compiled.clear();
-                    self.compiled_material = None;
+                    self.compiled_material.clear();
                     self.warnings
                         .push(format!("GPU rendering failed; using CPU: {reason}"));
                 }
             }
         }
-        if self.cpu_material.is_none() {
-            self.cpu_material = Some(CpuProgram::for_material(&self.program)?);
+        if !self.cpu_material.contains_key(&options.material) {
+            let prepared = CpuProgram::for_named_material(&self.program, &options.material)?;
+            self.cpu_material.insert(options.material.clone(), prepared);
         }
-        self.cpu_material
-            .as_ref()
-            .expect("prepared above")
-            .render_material_planes(&self.program, options, region)
+        self.cpu_material[&options.material].render_material_planes(&self.program, options, region)
     }
     /// Render every channel of a complete material image in bounded strips.
     ///

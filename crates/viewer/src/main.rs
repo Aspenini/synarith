@@ -414,6 +414,10 @@ impl Viewer {
                 }
             }
             Type::Vec2 => format!("vec2({}, {})", value.data[0], value.data[1]),
+            Type::Vec3 => format!(
+                "vec3({}, {}, {})",
+                value.data[0], value.data[1], value.data[2]
+            ),
             Type::Color => {
                 let a = value.data[3];
                 let u = if a > 0. { 1. / a } else { 0. };

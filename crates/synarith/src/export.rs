@@ -173,8 +173,9 @@ impl Renderer {
     /// Render a material and write one PNG per channel into `directory`, named
     /// after the channel (`albedo.png`, `normal.png`, ...).
     ///
-    /// Albedo and emissive are straight sRGB RGBA8; roughness, metallic,
-    /// occlusion, and the normal are linear RGBA8. Height is 16-bit greyscale
+    /// [`RenderOptions::material`] selects the material. Albedo, emissive, and
+    /// subsurface color are straight sRGB RGBA8; the normal and scalar channels are
+    /// linear RGBA8, scalars mapped by [`Channel::to_unit`] (IOR 1–3 onto 0–1). Height is 16-bit greyscale
     /// spanning [`MaterialExport::height_range`]. Every file is checked before
     /// any is written; existing files require `overwrite = true`.
     ///
@@ -187,11 +188,7 @@ impl Renderer {
         directory: &Path,
         overwrite: bool,
     ) -> Result<MaterialExport, String> {
-        let material = self
-            .program()
-            .material
-            .clone()
-            .ok_or("document has no material")?;
+        let material = options.material(self.program())?.clone();
         let files: Vec<(Channel, PathBuf)> = material
             .channels
             .iter()
@@ -222,7 +219,9 @@ impl Renderer {
                 _ => (
                     png::ColorType::Rgba,
                     png::BitDepth::Eight,
-                    pixels.rgba8(channel.kind()),
+                    image
+                        .channel_rgba8(*channel)
+                        .unwrap_or_else(|| pixels.rgba8(channel.kind())),
                 ),
             };
             let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;

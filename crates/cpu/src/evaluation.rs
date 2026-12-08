@@ -10,8 +10,12 @@ macro_rules! evaluator {
         fn splat(x: $scalar) -> Pixel {
             [x; 4]
         }
-        fn len(v: Pixel) -> $scalar {
-            (v[0] * v[0] + v[1] * v[1]).sqrt()
+        // Components a vector type uses: two for vec2, three for vec3.
+        fn dims(ty: Type) -> usize {
+            if ty == Type::Vec3 { 3 } else { 2 }
+        }
+        fn len(v: Pixel, n: usize) -> $scalar {
+            (0..n).map(|i| v[i] * v[i]).sum::<$scalar>().sqrt()
         }
         fn mix(a: Pixel, b: Pixel, t: $scalar) -> Pixel {
             std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
@@ -65,11 +69,36 @@ macro_rules! evaluator {
             ) >> 8) as $scalar)
                 / 16_777_216.
         }
-        /// Low-level recursive CPU field evaluator.
+        fn lattice(v: $scalar) -> i32 {
+            v.floor().clamp(-2147483648., 2147483520.) as i32
+        }
+        fn mixed_seed(base: u32, seed: $scalar, stream: $scalar, channel: $scalar) -> u32 {
+            (base ^ (seed as i32 as u32)).wrapping_add(stream as i32 as u32)
+                ^ (channel as i32 as u32).wrapping_mul(0x68bc21eb)
+        }
+        /// The sample context a field is evaluated in.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub struct Sample {
+            /// `p`: document position.
+            pub p: [$scalar; 2],
+        }
+        impl Sample {
+            /// A sample at document position `p`.
+            pub fn planar(p: [$scalar; 2]) -> Self {
+                Self { p }
+            }
+            // Move `p`.
+            fn at(mut self, p: [$scalar; 2]) -> Self {
+                self.p = p;
+                self
+            }
+        }
+        /// Low-level recursive CPU field evaluator with the full sample context.
         ///
-        /// Prefer [`sample`] for checked point sampling. Callers of this type must
-        /// provide a compiler-produced graph and a matching validated parameter slice.
-        pub struct Evaluator<'a> {
+        /// Like [`Evaluator`], plus `detail`, ground-plane tracking, and bound rasters.
+        /// Callers must provide a compiler-produced graph and a matching validated
+        /// parameter slice.
+        pub struct ContextEvaluator<'a> {
             /// Compiler-produced graph; graph indices and types must remain valid.
             pub program: &'a Program,
             /// Complete parameter values matching [`Program::parameters`].
@@ -80,6 +109,10 @@ macro_rules! evaluator {
             pub seed: u32,
             /// Tiles the render spans ([`RenderOptions::tiles`]), read as `tiles`.
             pub tiles: [$scalar; 2],
+            /// Requested level of detail, read as `detail`.
+            pub detail: $scalar,
+            /// Rasters bound to the document's slots.
+            pub rasters: &'a [Option<std::sync::Arc<crate::Raster>>],
         }
         enum Flow {
             Next,
@@ -87,12 +120,12 @@ macro_rules! evaluator {
             Continue,
             Return(Pixel),
         }
-        impl Evaluator<'_> {
+        impl ContextEvaluator<'_> {
             fn call_function(
                 &self,
                 index: usize,
                 argument: impl Fn(usize) -> Pixel,
-                p: [$scalar; 2],
+                s: Sample,
                 fp: $scalar,
                 plan: Option<&ExecutionPlan>,
             ) -> Pixel {
@@ -103,7 +136,7 @@ macro_rules! evaluator {
                 }
                 match self.execute(
                     &function.body,
-                    p,
+                    s,
                     fp,
                     &mut frame[..function.locals.len()],
                     plan,
@@ -115,7 +148,7 @@ macro_rules! evaluator {
             fn execute(
                 &self,
                 body: &[Instruction],
-                p: [$scalar; 2],
+                s: Sample,
                 fp: $scalar,
                 locals: &mut [Pixel],
                 plan: Option<&ExecutionPlan>,
@@ -123,21 +156,21 @@ macro_rules! evaluator {
                 for instruction in body {
                     match instruction {
                         Instruction::Store { slot, value } => {
-                            locals[*slot] = self.eval_with(*value, p, fp, locals, plan)
+                            locals[*slot] = self.eval_with(*value, s, fp, locals, plan)
                         }
                         Instruction::Return(value) => {
-                            return Flow::Return(self.eval_with(*value, p, fp, locals, plan));
+                            return Flow::Return(self.eval_with(*value, s, fp, locals, plan));
                         }
                         Instruction::Break => return Flow::Break,
                         Instruction::Continue => return Flow::Continue,
                         Instruction::If { condition, yes, no } => {
                             let selected =
-                                if self.eval_with(*condition, p, fp, locals, plan)[0] != 0. {
+                                if self.eval_with(*condition, s, fp, locals, plan)[0] != 0. {
                                     yes
                                 } else {
                                     no
                                 };
-                            let flow = self.execute(selected, p, fp, locals, plan);
+                            let flow = self.execute(selected, s, fp, locals, plan);
                             if !matches!(flow, Flow::Next) {
                                 return flow;
                             }
@@ -150,7 +183,7 @@ macro_rules! evaluator {
                         } => {
                             for index in *start..*end {
                                 locals[*slot] = [index as $scalar; 4];
-                                match self.execute(body, p, fp, locals, plan) {
+                                match self.execute(body, s, fp, locals, plan) {
                                     Flow::Break => break,
                                     Flow::Return(value) => return Flow::Return(value),
                                     _ => (),
@@ -163,10 +196,10 @@ macro_rules! evaluator {
                             body,
                         } => {
                             for _ in 0..*limit {
-                                if self.eval_with(*condition, p, fp, locals, plan)[0] == 0. {
+                                if self.eval_with(*condition, s, fp, locals, plan)[0] == 0. {
                                     break;
                                 }
-                                match self.execute(body, p, fp, locals, plan) {
+                                match self.execute(body, s, fp, locals, plan) {
                                     Flow::Break => break,
                                     Flow::Return(value) => return Flow::Return(value),
                                     _ => (),
@@ -180,7 +213,7 @@ macro_rules! evaluator {
             fn footprint(
                 &self,
                 id: usize,
-                p: [$scalar; 2],
+                s: Sample,
                 fp: $scalar,
                 locals: &[Pixel],
                 plan: Option<&ExecutionPlan>,
@@ -188,11 +221,15 @@ macro_rules! evaluator {
                 if fp <= 0. {
                     return 0.;
                 }
-                let center = self.eval_with(id, p, 0., locals, plan);
-                let dx = self.eval_with(id, [p[0] + fp, p[1]], 0., locals, plan);
-                let dy = self.eval_with(id, [p[0], p[1] + fp], 0., locals, plan);
-                ((dx[0] - center[0]).hypot(dx[1] - center[1]))
-                    .max((dy[0] - center[0]).hypot(dy[1] - center[1]))
+                let n = dims(self.program.nodes[id].ty);
+                let p = s.p;
+                let center = self.eval_with(id, s, 0., locals, plan);
+                let dx = self.eval_with(id, s.at([p[0] + fp, p[1]]), 0., locals, plan);
+                let dy = self.eval_with(id, s.at([p[0], p[1] + fp]), 0., locals, plan);
+                let distance = |a: Pixel| {
+                    (0..n).map(|i| (a[i] - center[i]) * (a[i] - center[i])).sum::<$scalar>().sqrt()
+                };
+                distance(dx).max(distance(dy))
             }
             /// Evaluate a graph node at a document-space position and sampling footprint.
             ///
@@ -204,12 +241,19 @@ macro_rules! evaluator {
             /// # Panics
             /// Panics on invalid graph/parameter indices; use [`sample`] for checked access.
             pub fn eval(&self, id: usize, p: [$scalar; 2], fp: $scalar) -> Pixel {
-                self.eval_with(id, p, fp, &[], None)
+                self.eval_with(id, Sample::planar(p), fp, &[], None)
+            }
+            /// Evaluate a graph node in a full sample context; see [`Self::eval`].
+            ///
+            /// # Panics
+            /// Panics on invalid graph/parameter indices.
+            pub fn eval_sample(&self, id: usize, sample: Sample, fp: $scalar) -> Pixel {
+                self.eval_with(id, sample, fp, &[], None)
             }
             pub(crate) fn eval_with(
                 &self,
                 id: usize,
-                p: [$scalar; 2],
+                s: Sample,
                 fp: $scalar,
                 locals: &[Pixel],
                 plan: Option<&ExecutionPlan>,
@@ -217,10 +261,10 @@ macro_rules! evaluator {
                 if let Some(plan) = plan {
                     let block = plan.block(id).expect("scheduled expression root");
                     if block.reuse_registers {
-                        return self.eval_registered(block, p, fp, locals, plan);
+                        return self.eval_registered(block, s, fp, locals, plan);
                     }
                 }
-                self.eval_node::<false>(id, p, fp, locals, plan, None)
+                self.eval_node::<false>(id, s, fp, locals, plan, None)
             }
             /// Wrap a position into the view box of a `tile;` document; others pass through.
             pub fn wrap(&self, q: [$scalar; 2]) -> [$scalar; 2] {
@@ -239,7 +283,7 @@ macro_rules! evaluator {
             fn eval_registered(
                 &self,
                 block: &ExpressionBlock,
-                p: [$scalar; 2],
+                s: Sample,
                 fp: $scalar,
                 locals: &[Pixel],
                 plan: &ExecutionPlan,
@@ -255,7 +299,7 @@ macro_rules! evaluator {
                 for (register, instruction) in block.nodes.iter().enumerate() {
                     values[register] = self.eval_node::<true>(
                         instruction.node,
-                        p,
+                        s,
                         fp,
                         locals,
                         Some(plan),
@@ -267,7 +311,7 @@ macro_rules! evaluator {
             fn eval_node<const REGISTERED: bool>(
                 &self,
                 id: usize,
-                p: [$scalar; 2],
+                s: Sample,
                 fp: $scalar,
                 locals: &[Pixel],
                 plan: Option<&ExecutionPlan>,
@@ -280,14 +324,15 @@ macro_rules! evaluator {
                         values[inputs[index]
                             .expect("lazy sources are evaluated only by sampling operations")]
                     } else {
-                        self.eval_node::<false>(node.inputs[index], p, fp, locals, plan, None)
+                        self.eval_node::<false>(node.inputs[index], s, fp, locals, plan, None)
                     }
                 };
                 let result = match &node.kind {
                     NodeKind::Constant(value) => value.data.map(<$scalar>::from),
                     NodeKind::Local(slot) => locals[*slot],
-                    NodeKind::Call(index) => self.call_function(*index, at, p, fp, plan),
-                    NodeKind::Position => [p[0], p[1], 0., 0.],
+                    NodeKind::Call(index) => self.call_function(*index, at, s, fp, plan),
+                    NodeKind::Position => [s.p[0], s.p[1], 0., 0.],
+                    NodeKind::Detail => splat(self.detail),
                     NodeKind::Time => splat(self.time),
                     NodeKind::Tiles => [self.tiles[0], self.tiles[1], 0., 0.],
                     NodeKind::Parameter(index) => self.parameters[*index].data.map(<$scalar>::from),
@@ -305,10 +350,11 @@ macro_rules! evaluator {
                         if *op == Op::SampleAt {
                             let coords = at(1);
                             let transformed_fp =
-                                self.footprint(node.inputs[1], p, fp, locals, plan);
+                                self.footprint(node.inputs[1], s, fp, locals, plan);
+                            let moved = s.at(self.wrap([coords[0], coords[1]]));
                             return self.eval_with(
                                 node.inputs[0],
-                                self.wrap([coords[0], coords[1]]),
+                                moved,
                                 transformed_fp,
                                 locals,
                                 plan,
@@ -322,17 +368,19 @@ macro_rules! evaluator {
                             if fp <= 0. {
                                 return splat(0.);
                             }
-                            if self.program.nodes[src].ty == Type::Vec2 {
-                                return splat(self.footprint(src, p, fp, locals, plan));
+                            if matches!(self.program.nodes[src].ty, Type::Vec2 | Type::Vec3) {
+                                return splat(self.footprint(src, s, fp, locals, plan));
                             }
-                            let dx = self.eval_with(src, [p[0] + fp * 0.5, p[1]], 0., locals, plan)
+                            let p = s.p;
+                            let dx = self.eval_with(src, s.at([p[0] + fp * 0.5, p[1]]), 0., locals, plan)
                                 [0]
-                                - self.eval_with(src, [p[0] - fp * 0.5, p[1]], 0., locals, plan)[0];
-                            let dy = self.eval_with(src, [p[0], p[1] + fp * 0.5], 0., locals, plan)
+                                - self.eval_with(src, s.at([p[0] - fp * 0.5, p[1]]), 0., locals, plan)[0];
+                            let dy = self.eval_with(src, s.at([p[0], p[1] + fp * 0.5]), 0., locals, plan)
                                 [0]
-                                - self.eval_with(src, [p[0], p[1] - fp * 0.5], 0., locals, plan)[0];
+                                - self.eval_with(src, s.at([p[0], p[1] - fp * 0.5]), 0., locals, plan)[0];
                             return splat(dx.abs() + dy.abs());
                         }
+                        let n = dims(self.program.nodes[node.inputs[0]].ty);
                         let a = at(0);
                         let b = if node.inputs.len() > 1 {
                             at(1)
@@ -401,23 +449,37 @@ macro_rules! evaluator {
                                     c
                                 }
                             }
-                            Length => splat(len(a)),
-                            Dot => splat(a[0] * b[0] + a[1] * b[1]),
+                            Length => splat(len(a, n)),
+                            Dot => splat((0..n).map(|i| a[i] * b[i]).sum::<$scalar>()),
                             Normalize => {
-                                let l = len(a);
-                                [safe_div(a[0], l), safe_div(a[1], l), 0., 0.]
+                                let l = len(a, n);
+                                std::array::from_fn(|i| if i < n { safe_div(a[i], l) } else { 0. })
+                            }
+                            Vec3 => [a[0], b[0], c[0], 0.],
+                            Z => splat(a[2]),
+                            Xy => [a[0], a[1], 0., 0.],
+                            Xz => [a[0], a[2], 0., 0.],
+                            Cross => [
+                                a[1] * b[2] - a[2] * b[1],
+                                a[2] * b[0] - a[0] * b[2],
+                                a[0] * b[1] - a[1] * b[0],
+                                0.,
+                            ],
+                            SampleRaster => {
+                                let v = crate::raster::sample_slot(
+                                    self.rasters,
+                                    a[0] as f64,
+                                    b[0] as f64,
+                                    b[1] as f64,
+                                );
+                                v.map(|x| x as $scalar)
                             }
                             Atan2 => splat(a[0].atan2(b[0])),
-                            Hash => {
-                                let seed = (self.seed ^ (b[0] as i32 as u32))
-                                    .wrapping_add(c[0] as i32 as u32)
-                                    ^ (at(3)[0] as i32 as u32).wrapping_mul(0x68bc21eb);
-                                splat(hash2(
-                                    a[0].floor().clamp(-2147483648., 2147483520.) as i32,
-                                    a[1].floor().clamp(-2147483648., 2147483520.) as i32,
-                                    seed,
-                                ))
-                            }
+                            Hash => splat(hash2(
+                                lattice(a[0]),
+                                lattice(a[1]),
+                                mixed_seed(self.seed, b[0], c[0], at(3)[0]),
+                            )),
                             Over => {
                                 let aa = a[3].clamp(0., 1.);
                                 [
@@ -433,6 +495,57 @@ macro_rules! evaluator {
                     }
                 };
                 result.map(finite)
+            }
+        }
+
+        /// Low-level recursive CPU field evaluator for planar (2D image) sampling.
+        ///
+        /// Prefer [`sample`] for checked point sampling. Callers of this type must
+        /// provide a compiler-produced graph and a matching validated parameter slice.
+        /// `detail` reads as 1 and no rasters are bound; use [`ContextEvaluator`] to
+        /// control those.
+        pub struct Evaluator<'a> {
+            /// Compiler-produced graph; graph indices and types must remain valid.
+            pub program: &'a Program,
+            /// Complete parameter values matching [`Program::parameters`].
+            pub parameters: &'a [Value],
+            /// Finite frame time in seconds.
+            pub time: $scalar,
+            /// Exact effective seed after applying any override.
+            pub seed: u32,
+            /// Tiles the render spans ([`RenderOptions::tiles`]), read as `tiles`.
+            pub tiles: [$scalar; 2],
+        }
+        impl<'a> Evaluator<'a> {
+            /// This evaluator with the full sample context.
+            pub fn context(&self) -> ContextEvaluator<'a> {
+                ContextEvaluator {
+                    program: self.program,
+                    parameters: self.parameters,
+                    time: self.time,
+                    seed: self.seed,
+                    tiles: self.tiles,
+                    detail: 1.,
+                    rasters: &[],
+                }
+            }
+            /// See [`ContextEvaluator::eval`].
+            ///
+            /// # Panics
+            /// Panics on invalid graph/parameter indices; use [`sample`] for checked access.
+            pub fn eval(&self, id: usize, p: [$scalar; 2], fp: $scalar) -> Pixel {
+                self.context().eval(id, p, fp)
+            }
+            /// See [`ContextEvaluator::eval_sample`].
+            ///
+            /// # Panics
+            /// Panics on invalid graph/parameter indices.
+            pub fn eval_sample(&self, id: usize, sample: Sample, fp: $scalar) -> Pixel {
+                self.context().eval_sample(id, sample, fp)
+            }
+            /// Wrap a position into the view box of a `tile;` document; others pass through.
+            pub fn wrap(&self, q: [$scalar; 2]) -> [$scalar; 2] {
+                self.context().wrap(q)
             }
         }
     };

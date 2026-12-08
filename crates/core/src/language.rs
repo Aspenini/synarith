@@ -61,6 +61,8 @@ pub enum Type {
     Vec2,
     /// Linear premultiplied RGBA.
     Color,
+    /// A three-component vector, such as a normal or a `voronoi` result.
+    Vec3,
 }
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -70,6 +72,7 @@ impl fmt::Display for Type {
             Self::Bool => "bool",
             Self::Vec2 => "vec2",
             Self::Color => "color",
+            Self::Vec3 => "vec3",
         })
     }
 }
@@ -196,11 +199,78 @@ pub enum StatementKind {
     Return(Expr),
 }
 /// A `material { channel = expression; ... }` block: physically based surface channels.
+///
+/// This is the anonymous material of a document (outputs `material.<channel>`). Named
+/// materials (`material bark { ... }`) are [`NamedMaterial`]s.
 #[derive(Clone, Debug)]
 pub struct MaterialBlock {
     /// Channel assignments in source order; names are checked by the compiler.
     pub channels: Vec<Declaration>,
+    /// Every item of the block in source order, including layers and local `let`s.
+    pub items: Vec<BlockItem>,
     /// Byte range of the complete block.
+    pub span: Span,
+}
+
+/// One statement inside a material or layer block.
+#[derive(Clone, Debug)]
+pub enum BlockItem {
+    /// `name = expression;` sets a channel. Later items can read it by name.
+    Assign(Declaration),
+    /// `let name = expression;` a block-local value.
+    Let(Declaration),
+    /// `layer name(arguments);` composite a layer over the channels so far.
+    Layer {
+        /// Layer definition name.
+        name: String,
+        /// Call arguments.
+        args: Vec<Argument>,
+        /// Statement range.
+        span: Span,
+    },
+    /// `blend channel = mode;` how a layer combines one channel with what lies below.
+    Blend {
+        /// Channel name.
+        channel: String,
+        /// Blend mode name (`mix`, `add`, `multiply`, `screen`, `overlay`, `min`, `max`).
+        mode: String,
+        /// Statement range.
+        span: Span,
+    },
+}
+impl BlockItem {
+    /// The item's source range.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Assign(d) | Self::Let(d) => d.span,
+            Self::Layer { span, .. } | Self::Blend { span, .. } => *span,
+        }
+    }
+}
+
+/// A named material block: `material bark { ... }`.
+#[derive(Clone, Debug)]
+pub struct NamedMaterial {
+    /// Material name, unique in the document.
+    pub name: String,
+    /// Statements in source order.
+    pub items: Vec<BlockItem>,
+    /// Byte range of the complete block.
+    pub span: Span,
+}
+
+/// A reusable `layer name(arguments) { ... }` definition for materials.
+#[derive(Clone, Debug)]
+pub struct LayerDefinition {
+    /// Layer name, in the function/group namespace.
+    pub name: String,
+    /// Ordered typed arguments.
+    pub args: Vec<(String, Type)>,
+    /// Optional constant defaults, in argument order.
+    pub defaults: Vec<Option<Expr>>,
+    /// Statements in source order.
+    pub items: Vec<BlockItem>,
+    /// Byte range of the definition.
     pub span: Span,
 }
 /// Parsed source and declarations, preserving comments through source spans.
@@ -215,8 +285,14 @@ pub struct Document {
     pub standard_library: Option<Span>,
     /// A `tile;` declaration: the document repeats across its view box.
     pub tile: Option<Span>,
-    /// The document's surface material, if it declares one.
+    /// The document's anonymous surface material, if it declares one.
     pub material: Option<MaterialBlock>,
+    /// Named material blocks in source order.
+    pub materials: Vec<NamedMaterial>,
+    /// Reusable material layer definitions.
+    pub layers: Vec<LayerDefinition>,
+    /// `raster name;` declarations: host-supplied images, in declaration order.
+    pub rasters: Vec<(String, Span)>,
     /// Exposed parameters in declaration order.
     pub parameters: Vec<Parameter>,
     /// Top-level named fields.
@@ -524,8 +600,9 @@ impl<'a> Parser<'a> {
             "int" => Ok(Type::Int),
             "bool" => Ok(Type::Bool),
             "vec2" => Ok(Type::Vec2),
+            "vec3" => Ok(Type::Vec3),
             "color" => Ok(Type::Color),
-            _ => Err(self.error("expected float, int, bool, vec2, or color")),
+            _ => Err(self.error("expected float, int, bool, vec2, vec3, or color")),
         }
     }
     fn signature(&mut self) -> Result<Signature, Diagnostic> {
@@ -806,6 +883,63 @@ impl<'a> Parser<'a> {
             },
         })
     }
+    // `{ item* }` of a material or layer block.
+    fn block_items(&mut self) -> Result<Vec<BlockItem>, Diagnostic> {
+        self.expect("{")?;
+        let mut items = vec![];
+        while !self.eat("}") {
+            let start = self.token().span.start;
+            let word = self.ident()?;
+            let next_is = |p: &Self, symbol: &str| p.token().kind == TokenKind::Symbol(symbol.into());
+            let end = |p: &Self| p.tokens[p.index - 1].span.end;
+            let item = if next_is(self, "=") {
+                self.take();
+                let expr = self.expr(0)?;
+                self.expect(";")?;
+                BlockItem::Assign(Declaration {
+                    name: word,
+                    expr,
+                    span: Span { start, end: end(self) },
+                })
+            } else {
+                match word.as_str() {
+                    "let" => BlockItem::Let(self.declaration(start)?),
+                    "layer" => {
+                        let call = self.expr(0)?;
+                        self.expect(";")?;
+                        let ExprKind::Call(name, args) = call.kind else {
+                            return Err(Diagnostic::new(
+                                self.source,
+                                call.span,
+                                "expected a layer call such as layer moss(amount: 0.5);",
+                            ));
+                        };
+                        BlockItem::Layer {
+                            name,
+                            args,
+                            span: Span { start, end: end(self) },
+                        }
+                    }
+                    "blend" => {
+                        let channel = self.ident()?;
+                        self.expect("=")?;
+                        let mode = self.ident()?;
+                        self.expect(";")?;
+                        BlockItem::Blend {
+                            channel,
+                            mode,
+                            span: Span { start, end: end(self) },
+                        }
+                    }
+                    _ => {
+                        return Err(self.error("expected NAME = expression;, let, layer, or blend"));
+                    }
+                }
+            };
+            items.push(item);
+        }
+        Ok(items)
+    }
     fn signed_number(&mut self) -> Result<f32, Diagnostic> {
         let sign = if self.eat("-") { -1.0 } else { 1.0 };
         match self.take().kind {
@@ -855,6 +989,9 @@ pub fn parse(source: &str) -> Result<Document, Diagnostic> {
         standard_library: None,
         tile: None,
         material: None,
+        materials: vec![],
+        layers: vec![],
+        rasters: vec![],
         parameters: vec![],
         declarations: vec![],
         outputs: vec![],
@@ -922,23 +1059,64 @@ pub fn parse(source: &str) -> Result<Document, Diagnostic> {
                     end: p.tokens[p.index - 1].span.end,
                 });
             }
-            "material" => {
+            "material" if p.token().kind == TokenKind::Symbol("{".into()) => {
                 if doc.material.is_some() {
                     return Err(p.error("duplicate material"));
                 }
-                p.expect("{")?;
-                let mut channels = vec![];
-                while !p.eat("}") {
-                    let at = p.token().span.start;
-                    channels.push(p.declaration(at)?);
-                }
+                let items = p.block_items()?;
+                let channels = items
+                    .iter()
+                    .filter_map(|item| match item {
+                        BlockItem::Assign(d) => Some(d.clone()),
+                        _ => None,
+                    })
+                    .collect();
                 doc.material = Some(MaterialBlock {
                     channels,
+                    items,
                     span: Span {
                         start,
                         end: p.tokens[p.index - 1].span.end,
                     },
                 });
+            }
+            "material" => {
+                let name = p.ident()?;
+                let items = p.block_items()?;
+                doc.materials.push(NamedMaterial {
+                    name,
+                    items,
+                    span: Span {
+                        start,
+                        end: p.tokens[p.index - 1].span.end,
+                    },
+                });
+            }
+            "layer" => {
+                let name = p.ident()?;
+                let (args, defaults) = p.signature()?;
+                let items = p.block_items()?;
+                doc.layers.push(LayerDefinition {
+                    name,
+                    args,
+                    defaults,
+                    items,
+                    span: Span {
+                        start,
+                        end: p.tokens[p.index - 1].span.end,
+                    },
+                });
+            }
+            "raster" => {
+                let name = p.ident()?;
+                p.expect(";")?;
+                doc.rasters.push((
+                    name,
+                    Span {
+                        start,
+                        end: p.tokens[p.index - 1].span.end,
+                    },
+                ));
             }
             "fn" => {
                 let name = p.ident()?;
@@ -1047,7 +1225,7 @@ pub fn parse(source: &str) -> Result<Document, Diagnostic> {
             }
             _ => {
                 return Err(
-                    p.error("expected param, let, fn, group, output, material, tile, seed, viewbox, or editor")
+                    p.error("expected param, let, fn, group, output, material, layer, raster, tile, seed, viewbox, or editor")
                 );
             }
         }

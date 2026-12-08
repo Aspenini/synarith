@@ -77,7 +77,7 @@ enum Control {
     Open(PathBuf),
     Inline(PathBuf, Arc<str>),
     Backend(Backend),
-    Export(PathBuf, ImageFormat, u8, FrameRequest),
+    Export(PathBuf, ImageFormat, u8, Box<FrameRequest>),
 }
 #[derive(Default)]
 struct Mailbox {
@@ -151,7 +151,7 @@ impl LiveWorker {
     }
     /// Export with selected dimensions, format, time, and camera; protect existing files.
     pub fn export(&self, path: PathBuf, format: ImageFormat, quality: u8, request: FrameRequest) {
-        self.control(Control::Export(path, format, quality, request));
+        self.control(Control::Export(path, format, quality, Box::new(request)));
     }
     /// Poll one event without blocking.
     pub fn poll(&self) -> Option<WorkerEvent> {

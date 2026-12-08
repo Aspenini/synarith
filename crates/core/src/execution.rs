@@ -150,10 +150,18 @@ impl ExecutionPlan {
                     | NodeKind::Position
                     | NodeKind::Time
                     | NodeKind::Tiles
+                    | NodeKind::Detail
                     | NodeKind::Parameter(_) => 0,
                     NodeKind::Call(_) | NodeKind::Builtin(Op::SampleAt | Op::Footprint) => 64,
                     NodeKind::Builtin(
-                        Op::Sin | Op::Cos | Op::Tan | Op::Pow | Op::Exp | Op::Log | Op::Hash,
+                        Op::Sin
+                        | Op::Cos
+                        | Op::Tan
+                        | Op::Pow
+                        | Op::Exp
+                        | Op::Log
+                        | Op::Hash
+                        | Op::SampleRaster,
                     ) => 8,
                     _ => 1,
                 };

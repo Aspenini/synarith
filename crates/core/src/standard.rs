@@ -43,11 +43,33 @@ fn statements(body: &[Statement], calls: &mut BTreeSet<String>) {
         }
     }
 }
+fn items(items: &[BlockItem], calls: &mut BTreeSet<String>) {
+    for item in items {
+        match item {
+            BlockItem::Assign(d) | BlockItem::Let(d) => expression(&d.expr, calls),
+            BlockItem::Layer { name, args, .. } => {
+                calls.insert(name.clone());
+                for a in args {
+                    expression(&a.value, calls);
+                }
+            }
+            _ => (),
+        }
+    }
+}
 fn calls(doc: &Document) -> BTreeSet<String> {
     let mut calls = BTreeSet::new();
-    let material = doc.material.iter().flat_map(|m| &m.channels);
-    for d in doc.declarations.iter().chain(&doc.outputs).chain(material) {
+    for d in doc.declarations.iter().chain(&doc.outputs) {
         expression(&d.expr, &mut calls);
+    }
+    if let Some(material) = &doc.material {
+        items(&material.items, &mut calls);
+    }
+    for asset in &doc.materials {
+        items(&asset.items, &mut calls);
+    }
+    for layer in &doc.layers {
+        items(&layer.items, &mut calls);
     }
     for g in &doc.groups {
         for d in &g.body {
@@ -83,6 +105,7 @@ pub fn expand_standard_library(doc: &Document) -> Result<String, Diagnostic> {
         .iter()
         .map(|f| f.name.clone())
         .chain(doc.groups.iter().map(|g| g.name.clone()))
+        .chain(doc.layers.iter().map(|l| l.name.clone()))
         .collect();
     let mut pending = calls(doc);
     while let Some(name) = pending.pop_first() {
@@ -127,6 +150,11 @@ fn library() -> &'static LibraryIndex {
             }
             expression(&g.result, &mut dependencies);
             index.insert(g.name.clone(), (g.span, dependencies));
+        }
+        for l in &doc.layers {
+            let mut dependencies = BTreeSet::new();
+            items(&l.items, &mut dependencies);
+            index.insert(l.name.clone(), (l.span, dependencies));
         }
         index
     })

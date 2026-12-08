@@ -63,6 +63,9 @@ enum Command {
         /// Directory for albedo.png, normal.png, height.png, ... and material.json.
         #[arg(short, long)]
         output: PathBuf,
+        /// Named material to export (`material NAME { ... }`); the default material when omitted.
+        #[arg(long, default_value = "")]
+        material: String,
         /// Edge length of the square textures, in pixels.
         #[arg(long, default_value_t = 1024)]
         size: u32,
@@ -148,9 +151,13 @@ fn run() -> Result<(), String> {
                 program.outputs.len(),
                 program.functions.len()
             );
-            if let Some(material) = &program.material {
+            for (name, material) in &program.materials {
                 let names: Vec<_> = material.channels.iter().map(|c| c.name()).collect();
-                println!("material: {}", names.join(", "));
+                let label = if name.is_empty() { "material".to_string() } else { format!("material {name}") };
+                println!("{label}: {}", names.join(", "));
+            }
+            if !program.rasters.is_empty() {
+                println!("rasters: {}", program.rasters.join(", "));
             }
             if program.tile {
                 println!("tile: repeats every view box");
@@ -194,7 +201,7 @@ fn run() -> Result<(), String> {
             } else {
                 let file = file.ok_or("provide a file or --operations")?;
                 let program = load(&read(&file)?).map_err(|e| e.to_string())?;
-                serde_json::json!({"version":1,"viewbox":program.viewbox,"seed":program.seed,"nodes":program.nodes.len(),"estimated_cost":program.estimated_cost,"tile":program.tile,"material":program.material.as_ref().map(|m|m.channels.iter().map(|c|c.name()).collect::<Vec<_>>()),"outputs":program.outputs.keys().map(|name|serde_json::json!({"name":name,"kind":if program.data_outputs.contains(name){"data"}else{"color"}})).collect::<Vec<_>>(),"parameters":program.parameters.iter().map(|p|serde_json::json!({"name":p.name,"type":p.ty,"default":p.default,"range":p.range})).collect::<Vec<_>>(),"functions":program.functions.iter().map(|f|serde_json::json!({"name":f.name,"parameters":f.parameters.iter().map(|(name,ty)|serde_json::json!({"name":name,"type":ty})).collect::<Vec<_>>(),"result":f.result,"locals":f.locals.len()})).collect::<Vec<_>>()})
+                serde_json::json!({"version":1,"viewbox":program.viewbox,"seed":program.seed,"nodes":program.nodes.len(),"estimated_cost":program.estimated_cost,"tile":program.tile,"material":program.material.as_ref().map(|m|m.channels.iter().map(|c|c.name()).collect::<Vec<_>>()),"materials":program.materials.iter().map(|(name,m)|serde_json::json!({"name":name,"channels":m.channels.iter().map(|c|c.name()).collect::<Vec<_>>(),"derived_normal":m.derived_normal})).collect::<Vec<_>>(),"rasters":program.rasters,"dependencies":program.outputs.keys().filter_map(|name|program.dependencies(name).ok().map(|d|(name.clone(),serde_json::json!({"parameters":d.parameters,"position":d.position,"time":d.time,"detail":d.detail,"tiles":d.tiles,"resamples":d.resamples,"rasters":d.rasters})))).collect::<serde_json::Map<_,_>>(),"outputs":program.outputs.keys().map(|name|serde_json::json!({"name":name,"kind":if program.data_outputs.contains(name){"data"}else{"color"}})).collect::<Vec<_>>(),"parameters":program.parameters.iter().map(|p|serde_json::json!({"name":p.name,"type":p.ty,"default":p.default,"range":p.range})).collect::<Vec<_>>(),"functions":program.functions.iter().map(|f|serde_json::json!({"name":f.name,"parameters":f.parameters.iter().map(|(name,ty)|serde_json::json!({"name":name,"type":ty})).collect::<Vec<_>>(),"result":f.result,"locals":f.locals.len()})).collect::<Vec<_>>()})
             };
             println!("{}", serde_json::to_string_pretty(&value).unwrap());
         }
@@ -230,6 +237,7 @@ fn run() -> Result<(), String> {
             tiles,
             parameters,
             force,
+            material,
         } => {
             let program = load(&read(&file)?).map_err(|e| e.to_string())?;
             let options = RenderOptions {
@@ -240,6 +248,7 @@ fn run() -> Result<(), String> {
                 samples,
                 tiles: [tiles; 2],
                 parameters: apply_overrides(&program, &parameters)?,
+                material,
                 ..Default::default()
             };
             let description = output.join("material.json");

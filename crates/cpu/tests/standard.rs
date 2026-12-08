@@ -75,6 +75,7 @@ fn every_public_source_library_algorithm_renders() {
                 } else {
                     match ty {
                         Type::Vec2 => "p-vec2(0.5,0.5)",
+                        Type::Vec3 => "vec3(x(p),0.0,y(p))-vec3(0.5,0.2,0.5)",
                         Type::Color => "rgba(x(p),y(p),0.3,0.6)",
                         Type::Bool => "true",
                         Type::Int => "5",
@@ -89,6 +90,7 @@ fn every_public_source_library_algorithm_renders() {
         let output = match ty {
             Type::Color => call,
             Type::Vec2 => format!("rgba(x({call}),y({call}),0)"),
+            Type::Vec3 => format!("rgba(x({call}),y({call}),z({call}))"),
             _ => format!("mix(rgba(0,0,0),rgba(1,1,1),{call})"),
         };
         let source = format!("syar 1;use std;seed 4294967295;output main={output};");

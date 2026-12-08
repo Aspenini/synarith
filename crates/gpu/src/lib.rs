@@ -110,7 +110,15 @@ pub fn uniform_bytes(program: &Program, options: &RenderOptions, region: Region)
 /// # Errors
 /// Returns an error for documents without a material, or execution-plan errors.
 pub fn material_wgsl(program: &Program) -> Result<String, String> {
-    shader::generate_material(program)
+    shader::generate_material(program, "")
+}
+/// [`material_wgsl`] for one material: `""` is the default material, otherwise
+/// a `material NAME { ... }` block, as [`RenderOptions::material`] selects.
+///
+/// # Errors
+/// Returns an error for unknown materials, or execution-plan errors.
+pub fn named_material_wgsl(program: &Program, name: &str) -> Result<String, String> {
+    shader::generate_material(program, name)
 }
 
 /// The uniform block for rendering `region` of a document's material, covering
@@ -120,7 +128,7 @@ pub fn material_uniform_bytes(
     options: &RenderOptions,
     region: Region,
 ) -> [u8; 80] {
-    let Some(material) = &program.material else {
+    let Ok(material) = options.material(program) else {
         return uniform_bytes(program, options, region);
     };
     let area = MaterialArea::around(material, region);
@@ -157,7 +165,7 @@ fn uniform_area(
         options.time.to_bits(),
         (options.tiles[0] as f32).to_bits(),
         (options.tiles[1] as f32).to_bits(),
-        0,
+        options.detail.to_bits(),
     ];
     let mut bytes = [0; 80];
     for (i, word) in words.iter().enumerate() {
@@ -314,7 +322,19 @@ impl GpuRenderer {
     /// Returns an error for documents without a material, or shader, pipeline,
     /// or device-resource errors.
     pub fn compile_material(&self, program: &Program) -> Result<GpuProgram, String> {
-        self.pipeline(material_wgsl(program)?, "material", true)
+        self.compile_named_material(program, "")
+    }
+    /// [`Self::compile_material`] for the material [`RenderOptions::material`] names.
+    ///
+    /// # Errors
+    /// Returns an error for unknown materials, or shader, pipeline, or
+    /// device-resource errors.
+    pub fn compile_named_material(
+        &self,
+        program: &Program,
+        name: &str,
+    ) -> Result<GpuProgram, String> {
+        self.pipeline(named_material_wgsl(program, name)?, name, true)
     }
     fn pipeline(&self, source: String, label: &str, material: bool) -> Result<GpuProgram, String> {
         self.scoped(|| {
@@ -359,7 +379,7 @@ impl GpuRenderer {
             let pipeline = self
                 .device
                 .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(label),
+                    label: Some(if material { "material" } else { label }),
                     layout: Some(&layout),
                     module: &module,
                     entry_point: Some("main"),
@@ -420,8 +440,8 @@ impl GpuRenderer {
         region: Region,
     ) -> Result<Vec<Pixel>, String> {
         let material = check_material(program, options, region)?;
-        if !compiled.material {
-            return Err("GPU program was not compiled for a material".into());
+        if !compiled.material || compiled.output != options.material {
+            return Err("GPU program was not compiled for this material".into());
         }
         let area = MaterialArea::around(material, region);
         let settings = material_uniform_bytes(program, options, region);

@@ -38,17 +38,26 @@
 //!             | "let" identifier "=" expression ";"
 //!             | "output" identifier "=" expression ";"
 //!             | "tile" ";"
-//!             | "material" "{" (channel "=" expression ";")* "}"
+//!             | "material" identifier? "{" surface-item* "}"
+//!             | "layer" identifier "(" typed-arguments? ")" "{" surface-item* "}"
+//!             | "raster" identifier ";"
 //!             | "group" identifier "(" typed-arguments? ")" "->" type
 //!                   "{" let-declaration* "return" expression ";" "}"
 //!             | "fn" identifier "(" typed-arguments? ")" "->" type block
 //!             | "editor" json-string ";"
 //! typed-argument = identifier ":" type ("=" constant)?
-//! type = "float" | "int" | "bool" | "vec2" | "color"
+//! type = "float" | "int" | "bool" | "vec2" | "vec3" | "color"
+//! surface-item = (channel | "slope" | "mask" | "height_blend") "=" expression ";"
+//!              | "let" identifier "=" expression ";"
+//!              | "layer" identifier "(" arguments? ")" ";"
+//!              | "blend" channel "=" blend-mode ";"
 //! channel = "albedo" | "height" | "roughness" | "metallic" | "occlusion" | "emissive"
+//!         | "opacity" | "specular" | "transmission" | "ior" | "clearcoat"
+//!         | "clearcoat_roughness" | "subsurface" | "subsurface_color" | "subsurface_radius"
+//! blend-mode = "mix" | "add" | "multiply" | "screen" | "overlay" | "min" | "max"
 //! ```
 //!
-//! There must be at least one output or a material. Names are unique within their namespace; output
+//! There must be at least one output, material, or asset block. Names are unique within their namespace; output
 //! names are separate from expression names. Groups and global values share a declaration
 //! namespace together with functions. Built-in function names may also be value names
 //! (`param scale: float = 6.0;` is valid), but cannot name groups/functions. Built-in variables,
@@ -223,7 +232,9 @@
 //! declared type. Colors are premultiplied linear RGBA internally; public color parameter values
 //! use the same representation.
 //!
-//! `vec2(x,y)` constructs a coordinate/vector. `rgba(r,g,b,a)` takes **straight linear** RGB,
+//! `vec2(x,y)` constructs a coordinate/vector and `vec3(x,y,z)` a three-component one; `z(v)`,
+//! `xy(v)`, `xz(v)`, and `cross(a,b)` complete the vec3 set, and `length`, `dot`, and `normalize`
+//! accept either vector type (both arguments of `dot` the same). `rgba(r,g,b,a)` takes **straight linear** RGB,
 //! clamps alpha to `[0,1]`, and premultiplies it; alpha defaults to one. `srgb("#RRGGBB")` and
 //! `srgb("#RRGGBBAA")` decode sRGB channels to linear light and premultiply by alpha. sRGB hex
 //! literals must use exactly six or eight hexadecimal digits.
@@ -270,11 +281,19 @@
 //! Seeded noise uses a fixed integer hash. Transcendentals and platform arithmetic can produce
 //! small differences; bitwise identity across platforms is not guaranteed.
 //!
+//! ## Level of detail: `detail`
+//!
+//! `detail` is a float, the level of detail the host asked for; 1 is full detail, and it is the
+//! same for every sample of a request. It lets an expression drop octaves or features at coarse
+//! levels (`fbm(q, octaves: int(2.0 + 4.0 * detail))`); results then depend on the host's level
+//! choice. Like `tiles`, the name is built in only when a document does not declare it.
+//!
 //! ## Outputs: color and data
 //!
-//! An output may be a `color`, a number, or a `vec2`. Color outputs are display color and are
+//! An output may be a `color`, a number, a `vec2`, or a `vec3`. Color outputs are display color and are
 //! encoded as straight sRGB when stored in 8 bits. Number and vector outputs are *data*: a float
-//! is stored as opaque grey (`[v, v, v, 1]`) and a `vec2` in red and green (`[x, y, 0, 1]`), and
+//! is stored as opaque grey (`[v, v, v, 1]`), a `vec2` in red and green (`[x, y, 0, 1]`), and a
+//! `vec3` in red, green, and blue (`[x, y, z, 1]`), and
 //! 8-bit storage keeps them linear. Use data outputs for masks, roughness, heights, and flow maps.
 //! [`crate::Program::output_kind`] reports which is which. Booleans need `select()`.
 //!
@@ -309,16 +328,29 @@
 //! ## Materials
 //!
 //! A `material` block describes a physically based surface in the metallic-roughness model used
-//! by glTF and real-time engines. Each channel is an expression:
+//! by glTF and real-time engines, with the common extensions. Each channel is an expression:
 //!
 //! | Channel | Type | Meaning |
 //! | --- | --- | --- |
-//! | `albedo` | color | Base color; alpha is opacity. Required. |
+//! | `albedo` | color | Base color; alpha is opacity unless `opacity` is given. Required. |
 //! | `height` | float | Surface relief in document units (the units of `p`). |
 //! | `roughness` | float | 0 smooth to 1 rough. |
 //! | `metallic` | float | 0 dielectric to 1 metal. |
 //! | `occlusion` | float | Ambient occlusion, 0 occluded to 1 open. |
 //! | `emissive` | color | Emitted linear light; may exceed one. |
+//! | `opacity` | float | Coverage, 0 to 1, for cutout or blended surfaces. |
+//! | `specular` | float | Dielectric specular level, 0 to 1; 0.5 is F0 = 4%. |
+//! | `transmission` | float | Light transmitted through a thin surface, 0 to 1. |
+//! | `ior` | float | Index of refraction, 1 to 3 (1.5 for most dielectrics). |
+//! | `clearcoat` | float | Strength of a clear lacquer layer, 0 to 1. |
+//! | `clearcoat_roughness` | float | Roughness of the lacquer, 0 to 1. |
+//! | `subsurface` | float | Subsurface scattering weight, 0 to 1. |
+//! | `subsurface_color` | color | Scattering color. |
+//! | `subsurface_radius` | float | Mean scattering distance in document units. |
+//!
+//! `Channel::range` gives each scalar's physical range, which exporters clamp to; 8-bit
+//! storage maps IOR 1–3 onto 0–1 (`Channel::to_unit`). Albedo, emissive, and subsurface color
+//! are color; the other channels are data.
 //!
 //! ```text
 //! syar 1;
@@ -334,7 +366,10 @@
 //!
 //! Channels compile to outputs named `material.albedo`, `material.height`, and so on, which
 //! render like any other output; without its own `main`, the document answers `main` with its
-//! albedo. When `height` is present, the material also has a derived `material.normal`: the
+//! albedo. When the block assigns `slope` (a vec2: the height's derivatives along x and y of
+//! `p`), the material has an *analytic* `material.normal` computed from it, which needs no
+//! neighboring samples; `fbm_gradient` and `noise_gradient` give exact slopes of the library
+//! noise. Otherwise, when `height` is present, the material also has a derived `material.normal`: the
 //! tangent-space normal of the height field, encoded `n * 0.5 + 0.5`, with +Y pointing up the
 //! image (the OpenGL and glTF convention). Because height is in document units, its slopes are
 //! the true slopes of the surface: with a unit view box, a height of 0.01 is a hundredth of a
@@ -345,9 +380,69 @@
 //! CPU, GPU, and `synarith` crates): one evaluation per sample computes all channels, so work they
 //! share runs once, and the normal is derived from the rendered heights instead of four extra
 //! height evaluations. The scalar channels travel packed together, one per component of a
-//! single plane, so a material moves little more data than one image. With one sample per axis it equals `material.normal` up to rounding; with
-//! supersampling it is the slope of the supersampled height. Material renders are not clipped to
-//! the view box.
+//! plane per four, so a material moves little more data than a few images. With one sample per
+//! axis the derived normal equals `material.normal` up to rounding; with supersampling it is the
+//! slope of the supersampled height. Material renders are not clipped to the view box.
+//!
+//! ### Named materials
+//!
+//! `material NAME { ... }` declares a named material whose channels compile to
+//! `material.NAME.CHANNEL`. A document may hold any number; `RenderOptions::material` selects
+//! one by name, and the empty name selects the default (the anonymous `material { ... }` block, or
+//! else the first named one).
+//!
+//! ### Layers
+//!
+//! `layer NAME(arguments) { ... }` defines a reusable, parameterized stack of channel
+//! assignments; `layer NAME(values);` inside a material or another layer applies it on top of
+//! the channels assigned so far. Inside a layer, `below_CHANNEL` reads the channel underneath (or
+//! its default when nothing below sets it), and the bare channel name reads the layer's own value
+//! assigned earlier. Three properties control how the layer composites:
+//!
+//! * `mask = expression;` — a float weight, 0 keeps the channels below, 1 shows the layer.
+//! * `blend CHANNEL = MODE;` — combine that channel with the one below by `mix` (the default),
+//!   `add`, `multiply`, `screen`, `overlay`, `min`, or `max`, weighted by the mask.
+//! * `height_blend = width;` — where the mask is partial, show the layer first where its height
+//!   stands above the height below, over a transition of `width` height units. Masks of 0 and 1
+//!   are unchanged.
+//!
+//! ```text
+//! layer worn_paint(color: color, wear: float = 0.3) {
+//!     mask = 1.0 - smoothstep(wear - 0.05, wear + 0.05, fbm(p * 8.0));
+//!     albedo = color;
+//!     roughness = 0.35;
+//!     height = below_height + 0.0002;
+//!     height_blend = 0.0004;
+//! }
+//! material door {
+//!     layer wood_planks(width: 0.12);
+//!     layer worn_paint(srgb("#3a5f4b"), wear: 0.4);
+//!     layer dirt(0.3);
+//! }
+//! ```
+//!
+//! Layers expand at compile time: they are as fast as writing the arithmetic by hand, and work
+//! they share is computed once. The source library provides generator layers (`bricks`,
+//! `wood_planks`, `concrete`, `asphalt`, `gravel`, `rock`, `metal`, `soil`, `mud`, `leaves`,
+//! `plaster`) and weathering layers (`wet`, `moss`, `dirt`, `rust`); their parameters are
+//! ordinary layer arguments, and document parameters passed to them stay adjustable at runtime.
+//!
+//! ### Parameters and partial regeneration
+//!
+//! `Program::dependencies(output)` reports what an output reads (parameters, `p`, `t`,
+//! `detail`, `tiles`, rasters, and whether it resamples), and
+//! `Program::outputs_using_parameter(i)` lists the outputs a parameter change invalidates, so a
+//! host that changes `wetness` re-renders only the channels that read it.
+//! `Program::specialize(&[(index, value)])` bakes fixed parameter values into a copy of the
+//! program and folds them through the graph.
+//!
+//! ## Rasters
+//!
+//! `raster NAME;` declares an image input that the host binds by slot (declaration order;
+//! `RenderOptions::rasters`). `sample_raster(NAME, coordinates)` samples it bilinearly at
+//! document coordinates inside the raster's bounds, wrapping or clamping as the host chose; an
+//! unbound slot reads as transparent black. Rasters are evaluated on the CPU only, so an output
+//! that reads one renders on the CPU even when a GPU is available.
 //!
 //! ## Source-library algorithm families
 //!

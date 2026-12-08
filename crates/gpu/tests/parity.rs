@@ -79,6 +79,10 @@ fn every_operation_and_bundled_document_matches_cpu() {
         return;
     };
     for op in operations() {
+        if op.name == "sample_raster" {
+            // CPU only; the shader generator rejects it (checked below).
+            continue;
+        }
         let input = |arg: &Input| match arg.default {
             Some(d) => match d.ty {
                 Type::Bool => {
@@ -96,7 +100,8 @@ fn every_operation_and_bundled_document_matches_cpu() {
                 _ => format!("{}", d.data[0]),
             },
             None => match arg.ty {
-                ArgType::Exact(Type::Vec2) => "p".into(),
+                ArgType::Exact(Type::Vec2) | ArgType::Vector => "p".into(),
+                ArgType::Exact(Type::Vec3) => "vec3(x(p),y(p),0.5)+vec3(0.1,0.2,0.3)".into(),
                 ArgType::Exact(Type::Color) => "rgba(0.3,0.6,0.8,0.7)".into(),
                 ArgType::Exact(Type::Bool) => "true".into(),
                 _ => "0.3".into(),
@@ -107,9 +112,20 @@ fn every_operation_and_bundled_document_matches_cpu() {
             op.name,
             op.inputs.iter().map(input).collect::<Vec<_>>().join(",")
         );
-        let expression = match op.result {
+        let result = match op.result {
+            ReturnType::Input(i) => match op.inputs[i].ty {
+                ArgType::Exact(t) => ReturnType::Exact(t),
+                ArgType::Vector => ReturnType::Exact(Type::Vec2),
+                _ => ReturnType::Exact(Type::Float),
+            },
+            r => r,
+        };
+        let expression = match result {
             ReturnType::Exact(Type::Color) => expression,
             ReturnType::Exact(Type::Vec2) => format!("rgba(x({expression}),y({expression}),0.2)"),
+            ReturnType::Exact(Type::Vec3) => {
+                format!("rgba(x({expression}),y({expression}),z({expression}))")
+            }
             ReturnType::Exact(Type::Bool) => {
                 format!("select({expression},rgba(1,1,1),rgba(0,0,0))")
             }
@@ -267,6 +283,7 @@ fn every_public_source_library_algorithm_matches_cpu() {
                 } else {
                     match ty {
                         Type::Vec2 => "p-vec2(0.5,0.5)",
+                        Type::Vec3 => "vec3(x(p),0.0,y(p))-vec3(0.5,0.2,0.5)",
                         Type::Color => "rgba(x(p),y(p),0.3,0.6)",
                         Type::Bool => "true",
                         Type::Int => "5",
@@ -281,6 +298,7 @@ fn every_public_source_library_algorithm_matches_cpu() {
         let output = match ty {
             Type::Color => call,
             Type::Vec2 => format!("rgba(x({call}),y({call}),0)"),
+            Type::Vec3 => format!("rgba(x({call}),y({call}),z({call}))"),
             _ => format!("mix(rgba(0,0,0),rgba(1,1,1),{call})"),
         };
 

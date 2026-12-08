@@ -104,6 +104,15 @@ pub struct RenderOptions {
     pub parameters: Vec<Value>,
     /// Shared cancellation token; clone it to cancel from another thread.
     pub cancellation: Cancellation,
+    /// Requested level of detail, read by documents as `detail` (finite, ≥ 0).
+    /// Hosts pick it (for example from a mip or LOD level); 1 is full detail.
+    pub detail: f32,
+    /// Material a material render evaluates: `""` (the default) selects the
+    /// document's default material, otherwise a `material NAME { ... }` block.
+    pub material: String,
+    /// Images bound to the document's `raster` slots, in declaration order.
+    /// Missing or `None` slots read as transparent black. CPU only.
+    pub rasters: Rasters,
 }
 impl Default for RenderOptions {
     fn default() -> Self {
@@ -119,6 +128,9 @@ impl Default for RenderOptions {
             tiles: [1, 1],
             parameters: vec![],
             cancellation: Cancellation::default(),
+            detail: 1.,
+            material: String::new(),
+            rasters: Vec::new(),
         }
     }
 }
@@ -143,7 +155,8 @@ impl RenderOptions {
     /// # Errors
     /// Rejects empty/out-of-bounds regions, dimensions outside 1–1048576, regions
     /// above 67108864 float pixels (1 GiB), samples outside 1–8, nonfinite time,
-    /// invalid parameter overrides, or unknown outputs. GPU limits are checked separately.
+    /// invalid parameter overrides, negative or nonfinite detail, more rasters than
+    /// declared slots, or unknown outputs. GPU limits are checked separately.
     pub fn validate(&self, program: &Program, region: Region) -> Result<(), String> {
         if self.width == 0 || self.height == 0 || self.width > 1_048_576 || self.height > 1_048_576
         {
@@ -205,6 +218,16 @@ impl RenderOptions {
         if !self.time.is_finite() {
             return Err("time must be finite".into());
         }
+        if !self.detail.is_finite() || self.detail < 0. {
+            return Err("detail must be finite and nonnegative".into());
+        }
+        if self.rasters.len() > program.rasters.len() {
+            return Err(format!(
+                "{} rasters bound but the document declares {} raster slots",
+                self.rasters.len(),
+                program.rasters.len()
+            ));
+        }
         if !self.parameters.is_empty() {
             program.check_parameters(&self.parameters)?
         }
@@ -222,6 +245,27 @@ impl RenderOptions {
     /// [`Self::tiles`] as floats, as documents read it.
     pub fn tile_span(&self) -> [f32; 2] {
         self.tiles.map(|n| n as f32)
+    }
+    /// The material [`Self::material`] selects; see [`select_material`].
+    ///
+    /// # Errors
+    /// Rejects documents without that material.
+    pub fn material<'a>(&self, program: &'a Program) -> Result<&'a Material, String> {
+        select_material(program, &self.material)
+    }
+    pub(crate) fn uniforms<'a>(
+        &'a self,
+        program: &Program,
+        parameters: &'a [Value],
+    ) -> batch::Uniforms<'a> {
+        batch::Uniforms {
+            parameters,
+            time: self.time,
+            seed: self.seed.unwrap_or(program.seed),
+            tiles: self.tile_span(),
+            detail: self.detail,
+            rasters: &self.rasters,
+        }
     }
     /// Return the rectangle covering the complete requested output image.
     pub fn full_region(&self) -> Region {
@@ -353,10 +397,7 @@ impl CpuProgram {
         }
         let evaluator = batch::BatchEvaluator::new(
             program,
-            &parameters,
-            options.time,
-            options.seed.unwrap_or(program.seed),
-            options.tile_span(),
+            options.uniforms(program, &parameters),
             &self.plan,
         );
         let mut pixels = Vec::new();
@@ -414,12 +455,14 @@ impl CpuProgram {
         view: [f64; 4],
     ) -> Result<Vec<Pixel>, String> {
         let output = program.output(&options.output)?;
-        let evaluator = Evaluator64 {
+        let evaluator = evaluation::double::ContextEvaluator {
             program,
             parameters,
             time: f64::from(options.time),
             seed: options.seed.unwrap_or(program.seed),
             tiles: options.tile_span().map(f64::from),
+            detail: f64::from(options.detail),
+            rasters: &options.rasters,
         };
         let unit = (view[2] / f64::from(options.width)).max(view[3] / f64::from(options.height));
         // Keep offsets relative to the center until the final coordinate addition.
@@ -462,7 +505,7 @@ impl CpuProgram {
                             {
                                 let value = evaluator.eval_with(
                                     output,
-                                    evaluator.wrap(p),
+                                    evaluation::double::Sample::planar(evaluator.wrap(p)),
                                     unit / f64::from(options.samples),
                                     &[],
                                     Some(&self.plan),
@@ -579,7 +622,8 @@ fn sample_with_plan(
         seed: seed.unwrap_or(program.seed),
         tiles: [1., 1.],
     }
-    .eval_with(id, p, footprint, &[], plan);
+    .context()
+    .eval_with(id, Sample::planar(p), footprint, &[], plan);
     Ok(Value {
         ty: Type::Color,
         data: value,
@@ -611,6 +655,15 @@ pub fn finite(v: f32) -> f32 {
 mod batch;
 mod evaluation;
 mod material;
+mod raster;
+mod region;
+pub use raster::{Raster, Rasters};
+pub use region::*;
+/// Full-context f64 CPU evaluator; see [`ContextEvaluator`].
+pub use evaluation::double::ContextEvaluator as ContextEvaluator64;
+/// Sample context of an f64 evaluation; see [`Sample`].
+pub use evaluation::double::Sample as Sample64;
+pub use evaluation::single::{ContextEvaluator, Sample};
 /// CPU evaluator with f64 intermediate arithmetic for precise camera rendering.
 /// Source constants and parameter values retain their compiled f32 values.
 pub use evaluation::double::Evaluator as Evaluator64;

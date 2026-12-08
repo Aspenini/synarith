@@ -21,7 +21,7 @@ const L: usize = LANES;
 type Reg = [f32; 4 * L];
 const ZERO: Reg = [0.; 4 * L];
 
-/// Positions and sampling footprints of the samples in a batch.
+/// Sample contexts and sampling footprints of the samples in a batch.
 #[derive(Clone)]
 pub(crate) struct Lanes {
     pub x: [f32; L],
@@ -37,6 +37,11 @@ impl Lanes {
             fp: [0.; L],
             n: 0,
         }
+    }
+    // Set lane `i`'s `p` to `(x, y)`.
+    pub(crate) fn move_p(&mut self, i: usize, x: f32, y: f32) {
+        self.x[i] = x;
+        self.y[i] = y;
     }
 }
 
@@ -66,9 +71,17 @@ struct Exits {
 fn width(ty: Type) -> usize {
     match ty {
         Type::Vec2 => 2,
+        Type::Vec3 => 3,
         Type::Color => 4,
         _ => 1,
     }
+}
+fn lattice(v: f32) -> i32 {
+    v.floor().clamp(-2147483648., 2147483520.) as i32
+}
+fn mixed_seed(base: u32, seed: f32, stream: f32, channel: f32) -> u32 {
+    (base ^ (seed as i32 as u32)).wrapping_add(stream as i32 as u32)
+        ^ (channel as i32 as u32).wrapping_mul(0x68bc21eb)
 }
 fn safe_div(a: f32, b: f32) -> f32 {
     if b.abs() > 1e-20 { a / b } else { 0. }
@@ -103,25 +116,32 @@ pub(crate) struct BatchEvaluator<'a> {
     pub time: f32,
     pub seed: u32,
     pub tiles: [f32; 2],
+    pub detail: f32,
+    pub rasters: &'a [Option<std::sync::Arc<crate::Raster>>],
     pub plan: &'a ExecutionPlan,
     widths: Vec<usize>,
 }
 
+/// Uniform inputs of one batched evaluation.
+pub(crate) struct Uniforms<'a> {
+    pub parameters: &'a [Value],
+    pub time: f32,
+    pub seed: u32,
+    pub tiles: [f32; 2],
+    pub detail: f32,
+    pub rasters: &'a [Option<std::sync::Arc<crate::Raster>>],
+}
+
 impl<'a> BatchEvaluator<'a> {
-    pub(crate) fn new(
-        program: &'a Program,
-        parameters: &'a [Value],
-        time: f32,
-        seed: u32,
-        tiles: [f32; 2],
-        plan: &'a ExecutionPlan,
-    ) -> Self {
+    pub(crate) fn new(program: &'a Program, uniforms: Uniforms<'a>, plan: &'a ExecutionPlan) -> Self {
         Self {
             program,
-            parameters,
-            time,
-            seed,
-            tiles,
+            parameters: uniforms.parameters,
+            time: uniforms.time,
+            seed: uniforms.seed,
+            tiles: uniforms.tiles,
+            detail: uniforms.detail,
+            rasters: uniforms.rasters,
             plan,
             widths: program.nodes.iter().map(|n| width(n.ty)).collect(),
         }
@@ -329,6 +349,7 @@ impl<'a> BatchEvaluator<'a> {
                 o[L..L + n].copy_from_slice(&lanes.y[..n]);
             }
             NodeKind::Time => o[..n].fill(self.time),
+            NodeKind::Detail => o[..n].fill(self.detail),
             NodeKind::Tiles => {
                 o[..n].fill(self.tiles[0]);
                 o[L..L + n].fill(self.tiles[1]);
@@ -441,31 +462,77 @@ impl<'a> BatchEvaluator<'a> {
                     }
                     Length => {
                         let a = input(0);
-                        scalar!(|l: usize| -> f32 { (a[l] * a[l] + a[L + l] * a[L + l]).sqrt() })
+                        let d = iw(0);
+                        scalar!(|l: usize| -> f32 {
+                            (0..d).map(|c| a[c * L + l] * a[c * L + l]).sum::<f32>().sqrt()
+                        })
                     }
                     Dot => {
                         let (a, b) = (input(0), input(1));
-                        scalar!(|l| a[l] * b[l] + a[L + l] * b[L + l])
+                        let d = iw(0);
+                        scalar!(|l| (0..d).map(|c| a[c * L + l] * b[c * L + l]).sum::<f32>())
                     }
                     Normalize => {
                         let a = input(0);
+                        let d = iw(0);
                         for lane in 0..n {
-                            let len = (a[lane] * a[lane] + a[L + lane] * a[L + lane]).sqrt();
-                            o[lane] = safe_div(a[lane], len);
-                            o[L + lane] = safe_div(a[L + lane], len);
+                            let len = (0..d)
+                                .map(|c| a[c * L + lane] * a[c * L + lane])
+                                .sum::<f32>()
+                                .sqrt();
+                            for c in 0..d {
+                                o[c * L + lane] = safe_div(a[c * L + lane], len);
+                            }
+                        }
+                    }
+                    Vec3 => {
+                        for lane in 0..n {
+                            o[lane] = a0(0, lane);
+                            o[L + lane] = a0(1, lane);
+                            o[2 * L + lane] = a0(2, lane);
+                        }
+                    }
+                    Z => scalar!(|l| head[inputs[0]][2 * L + l]),
+                    Xy | Xz => {
+                        let a = input(0);
+                        let second = if *op == Xy { 1 } else { 2 };
+                        for lane in 0..n {
+                            o[lane] = a[lane];
+                            o[L + lane] = a[second * L + lane];
+                        }
+                    }
+                    Cross => {
+                        let (a, b) = (input(0), input(1));
+                        for lane in 0..n {
+                            let (ax, ay, az) = (a[lane], a[L + lane], a[2 * L + lane]);
+                            let (bx, by, bz) = (b[lane], b[L + lane], b[2 * L + lane]);
+                            o[lane] = ay * bz - az * by;
+                            o[L + lane] = az * bx - ax * bz;
+                            o[2 * L + lane] = ax * by - ay * bx;
+                        }
+                    }
+                    SampleRaster => {
+                        let c = input(1);
+                        for lane in 0..n {
+                            let v = crate::raster::sample_slot(
+                                self.rasters,
+                                f64::from(a0(0, lane)),
+                                f64::from(c[lane]),
+                                f64::from(c[L + lane]),
+                            );
+                            for k in 0..4 {
+                                o[k * L + lane] = v[k];
+                            }
                         }
                     }
                     Atan2 => scalar!(|l| a0(0, l).atan2(a0(1, l))),
                     Hash => {
                         let a = input(0);
                         scalar!(|l| {
-                            let seed = (self.seed ^ (a0(1, l) as i32 as u32))
-                                .wrapping_add(a0(2, l) as i32 as u32)
-                                ^ (a0(3, l) as i32 as u32).wrapping_mul(0x68bc21eb);
                             hash2(
-                                a[l].floor().clamp(-2147483648., 2147483520.) as i32,
-                                a[L + l].floor().clamp(-2147483648., 2147483520.) as i32,
-                                seed,
+                                lattice(a[l]),
+                                lattice(a[L + l]),
+                                mixed_seed(self.seed, a0(1, l), a0(2, l), a0(3, l)),
                             )
                         })
                     }
@@ -744,16 +811,24 @@ impl<'a> BatchEvaluator<'a> {
         self.eval_into(id, &shifted, live, frame, s, regs);
         for (k, (dx, dy)) in [(1., 0.), (0., 1.)].into_iter().enumerate() {
             for lane in 0..lanes.n {
-                shifted.x[lane] = lanes.x[lane] + lanes.fp[lane] * dx;
-                shifted.y[lane] = lanes.y[lane] + lanes.fp[lane] * dy;
+                shifted.move_p(
+                    lane,
+                    lanes.x[lane] + lanes.fp[lane] * dx,
+                    lanes.y[lane] + lanes.fp[lane] * dy,
+                );
             }
             self.eval_into(id, &shifted, live, frame, s, regs + 1 + k);
         }
+        let d = self.widths[id];
         let (center, dx, dy) = (&s.regs[regs], &s.regs[regs + 1], &s.regs[regs + 2]);
         for lane in lanes_of(live) {
-            let ex = (dx[lane] - center[lane]).hypot(dx[L + lane] - center[L + lane]);
-            let ey = (dy[lane] - center[lane]).hypot(dy[L + lane] - center[L + lane]);
-            result[lane] = ex.max(ey);
+            let distance = |r: &Reg| {
+                (0..d)
+                    .map(|c| (r[c * L + lane] - center[c * L + lane]).powi(2))
+                    .sum::<f32>()
+                    .sqrt()
+            };
+            result[lane] = distance(dx).max(distance(dy));
         }
         s.top = regs;
         result
@@ -774,7 +849,8 @@ impl<'a> BatchEvaluator<'a> {
         let mut moved = lanes.clone();
         let c = &s.regs[coords];
         for lane in 0..lanes.n {
-            (moved.x[lane], moved.y[lane]) = self.wrap(c[lane], c[L + lane]);
+            let (x, y) = self.wrap(c[lane], c[L + lane]);
+            moved.move_p(lane, x, y);
             moved.fp[lane] = fp[lane];
         }
         self.eval_into(node.inputs[0], &moved, mask, frame, s, out);
@@ -790,7 +866,7 @@ impl<'a> BatchEvaluator<'a> {
         s: &mut Scratch,
     ) {
         let src = node.inputs[0];
-        let result = if self.program.nodes[src].ty == Type::Vec2 {
+        let result = if matches!(self.program.nodes[src].ty, Type::Vec2 | Type::Vec3) {
             self.coordinate_footprint(src, lanes, mask, frame, s)
         } else {
             // Scalar: |central difference in X| + |central difference in Y|.
@@ -810,8 +886,11 @@ impl<'a> BatchEvaluator<'a> {
                     .enumerate()
                 {
                     for lane in 0..lanes.n {
-                        shifted.x[lane] = lanes.x[lane] + lanes.fp[lane] * dx;
-                        shifted.y[lane] = lanes.y[lane] + lanes.fp[lane] * dy;
+                        shifted.move_p(
+                            lane,
+                            lanes.x[lane] + lanes.fp[lane] * dx,
+                            lanes.y[lane] + lanes.fp[lane] * dy,
+                        );
                     }
                     self.eval_into(src, &shifted, live, frame, s, regs + k);
                 }
@@ -885,7 +964,8 @@ pub(crate) fn row_batches(
             if !clip || evaluator.program.tile || mapping.contains(p) {
                 mask |= 1 << lane;
             }
-            (lanes.x[lane], lanes.y[lane]) = evaluator.wrap_point(p);
+            let (x, y) = evaluator.wrap_point(p);
+            lanes.move_p(lane, x, y);
             lanes.fp[lane] = fp;
             owners[lane] = col;
         }

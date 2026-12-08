@@ -41,10 +41,10 @@ impl MaterialArea {
 /// One rendered material channel, row-major.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChannelData {
-    /// Albedo and emissive (linear premultiplied RGBA) and the normal
-    /// (`n * 0.5 + 0.5`, +Y up the image).
+    /// Albedo, emissive and subsurface color (linear premultiplied RGBA) and
+    /// the normal (`n * 0.5 + 0.5`, +Y up the image).
     Rgba(Vec<Pixel>),
-    /// Height, roughness, metallic, or occlusion: one linear value per pixel.
+    /// A scalar channel such as height or roughness: one linear value per pixel.
     Scalar(Vec<f32>),
 }
 impl ChannelData {
@@ -138,6 +138,20 @@ impl MaterialPixels {
             ChannelData::Rgba(_) => None,
         }
     }
+    /// RGBA8 bytes of one channel for storage: colors as [`encode_rgba8`] by
+    /// [`Channel::kind`], scalars through [`Channel::to_unit`] as linear grey.
+    pub fn channel_rgba8(&self, channel: Channel) -> Option<Vec<u8>> {
+        Some(match self.get(channel)? {
+            ChannelData::Rgba(p) => encode_rgba8(channel.kind(), p),
+            ChannelData::Scalar(v) => v
+                .iter()
+                .flat_map(|v| {
+                    let b = (channel.to_unit(*v) * 255. + 0.5) as u8;
+                    [b, b, b, 255]
+                })
+                .collect(),
+        })
+    }
     /// glTF-style packed bytes: occlusion in red, roughness in green, metallic in
     /// blue, alpha 255, linear. A missing channel is 255 (one), so an engine's own
     /// factor for it applies unchanged; one texture serves all three slots.
@@ -170,10 +184,7 @@ impl MaterialPixels {
         region: Region,
         planes: &[Pixel],
     ) -> Result<Self, String> {
-        let material = program
-            .material
-            .as_ref()
-            .ok_or("document has no material")?;
+        let material = options.material(program)?;
         let mut pixels = Self::new(material, region.width, region.height);
         pixels.fill(program, options, region, [region.x, region.y], planes)?;
         Ok(pixels)
@@ -203,10 +214,7 @@ impl MaterialPixels {
         origin: [u32; 2],
         planes: &[Pixel],
     ) -> Result<(), String> {
-        let material = program
-            .material
-            .as_ref()
-            .ok_or("document has no material")?;
+        let material = options.material(program)?;
         let order = material.planes();
         let area = MaterialArea::around(material, region);
         let n = area.len();
@@ -329,10 +337,7 @@ pub fn check_material<'a>(
     region: Region,
 ) -> Result<&'a Material, String> {
     options.validate(program, region)?;
-    let material = program
-        .material
-        .as_ref()
-        .ok_or("document has no material")?;
+    let material = options.material(program)?;
     if options.precise_viewport.is_some() {
         return Err("material renders do not support f64 cameras".into());
     }
@@ -349,14 +354,19 @@ impl CpuProgram {
     /// # Errors
     /// Rejects documents without a material and bounded scheduling-allocation errors.
     pub fn for_material(program: &Program) -> Result<Self, String> {
-        let material = program
-            .material
-            .as_ref()
-            .ok_or("document has no material")?;
+        Self::for_named_material(program, "")
+    }
+    /// Prepare a fused schedule for every plane of one material: `""` selects the
+    /// default material ([`Program::material`]), as [`RenderOptions::material`] does.
+    ///
+    /// # Errors
+    /// Rejects unknown materials and bounded scheduling-allocation errors.
+    pub fn for_named_material(program: &Program, name: &str) -> Result<Self, String> {
+        let material = select_material(program, name)?;
         let names: Vec<String> = material
             .evaluated()
             .iter()
-            .map(|c| c.output_name())
+            .map(|c| material.output(*c))
             .collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         Ok(Self {
@@ -406,14 +416,8 @@ impl CpuProgram {
         } else {
             options.parameters.clone()
         };
-        let evaluator = batch::BatchEvaluator::new(
-            program,
-            &parameters,
-            options.time,
-            options.seed.unwrap_or(program.seed),
-            options.tile_span(),
-            &self.plan,
-        );
+        let evaluator =
+            batch::BatchEvaluator::new(program, options.uniforms(program, &parameters), &self.plan);
         let mapping = Mapping::new(options.view(program), options.width, options.height);
         let count = (options.samples * options.samples) as f32;
         let width = area.width as usize;
@@ -500,7 +504,26 @@ pub fn render_material(
     options: &RenderOptions,
     region: Region,
 ) -> Result<MaterialPixels, String> {
-    CpuProgram::for_material(program)?.render_material(program, options, region)
+    CpuProgram::for_named_material(program, &options.material)?
+        .render_material(program, options, region)
+}
+
+/// The material `name` selects: `""` is the default material, otherwise a named
+/// `material NAME { ... }` block.
+///
+/// # Errors
+/// Rejects documents without that material.
+pub fn select_material<'a>(program: &'a Program, name: &str) -> Result<&'a Material, String> {
+    if name.is_empty() {
+        program
+            .material
+            .as_ref()
+            .ok_or_else(|| "document has no material".to_string())
+    } else {
+        program
+            .named_material(name)
+            .ok_or_else(|| format!("document has no material named {name}"))
+    }
 }
 
 /// Convert pixels to RGBA8 bytes for storage according to their kind.

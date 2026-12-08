@@ -2,6 +2,9 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 mod functions;
+mod optimize;
+mod rasters;
+mod surface;
 pub use functions::{
     Function, Instruction, MAX_FUNCTION_INSTRUCTIONS, MAX_FUNCTION_LOCALS, MAX_FUNCTIONS,
     MAX_LOOP_ITERATIONS,
@@ -56,6 +59,13 @@ impl Value {
             data: [x, y, 0., 0.],
         }
     }
+    /// Construct an XYZ vector with a zero W component.
+    pub fn vec3(x: f32, y: f32, z: f32) -> Self {
+        Self {
+            ty: Type::Vec3,
+            data: [x, y, z, 0.],
+        }
+    }
     /// Construct premultiplied color from **straight linear** RGB and alpha.
     ///
     /// Clamps alpha to `[0, 1]`; RGB is not clamped or decoded from sRGB.
@@ -85,6 +95,8 @@ pub enum NodeKind {
     Tiles,
     /// A render-time parameter index in declaration order.
     Parameter(usize),
+    /// `detail`: the level of detail the host requested, a float (0 is coarsest).
+    Detail,
     /// A unary operator.
     Unary(UnaryOp),
     /// An infix arithmetic, comparison, or logical operator.
@@ -234,8 +246,13 @@ pub struct Program {
     pub data_outputs: BTreeSet<String>,
     /// Whether the document repeats across its view box (`tile;`).
     pub tile: bool,
-    /// The document's material channels, if it declares a material block.
+    /// The default material: the anonymous `material { ... }` block, or else the
+    /// first named material. Material renders without a name use it.
     pub material: Option<Material>,
+    /// Every material by name; the anonymous material is under the empty name.
+    pub materials: BTreeMap<String, Material>,
+    /// Declared `raster` inputs in slot order; hosts bind images by slot.
+    pub rasters: Vec<String>,
     /// Parameter definitions in declaration order.
     pub parameters: Vec<ParameterInfo>,
     /// Named compiled fields mapped to node indices, including expanded group locals.
@@ -272,12 +289,22 @@ impl Program {
             .ok_or_else(|| format!("unknown output '{name}'"))
     }
     /// The declared output a name refers to, applying the `main` material alias.
-    pub fn output_name<'a>(&self, name: &'a str) -> &'a str {
-        if name == "main" && !self.outputs.contains_key("main") && self.material.is_some() {
-            "material.albedo"
+    pub fn output_name<'a>(&'a self, name: &'a str) -> &'a str {
+        if name == "main"
+            && !self.outputs.contains_key("main")
+            && let Some(material) = &self.material
+        {
+            let albedo = material.output(Channel::Albedo);
+            self.outputs
+                .get_key_value(&albedo)
+                .map_or(name, |(key, _)| key.as_str())
         } else {
             name
         }
+    }
+    /// Find a material by name; the empty name is the anonymous material.
+    pub fn named_material(&self, name: &str) -> Option<&Material> {
+        self.materials.get(name)
     }
     /// Whether an output holds display color or linear data.
     ///
@@ -333,6 +360,7 @@ struct Compiler<'a> {
     depth: usize,
     functions: BTreeMap<String, usize>,
     active_functions: BTreeSet<String>,
+    active_layers: Vec<String>,
     instruction_count: usize,
 }
 impl<'a> Compiler<'a> {
@@ -355,6 +383,7 @@ impl<'a> Compiler<'a> {
                 | NodeKind::Time
                 | NodeKind::Tiles
                 | NodeKind::Parameter(_)
+                | NodeKind::Detail
                 | NodeKind::Local(_)
                 | NodeKind::Call(_)
                 | NodeKind::Builtin(Op::PixelSize)
@@ -439,6 +468,9 @@ impl<'a> Compiler<'a> {
                         self.push(NodeKind::Tiles, vec![], Type::Vec2, span)
                     }
                     "tile_id" if !self.declared(n) => self.tile_id(span),
+                    "detail" if !self.declared(n) => {
+                        self.push(NodeKind::Detail, vec![], Type::Float, span)
+                    }
                     "pi" => self.literal(Value::float(std::f32::consts::PI), span),
                     "tau" => self.literal(Value::float(std::f32::consts::TAU), span),
                     _ => self.resolve(n, span),
@@ -502,6 +534,9 @@ impl<'a> Compiler<'a> {
             ExprKind::Call(name, args) => {
                 if self.doc.functions.iter().any(|f| f.name == *name) {
                     return self.function_call(name, args, locals, span);
+                }
+                if name == "sample_raster" {
+                    return self.raster_call(args, locals, span);
                 }
                 if name == "srgb" {
                     if args.len() != 1 || args[0].name.is_some() {
@@ -630,6 +665,11 @@ impl<'a> Compiler<'a> {
                         return Err(self.err(span, "inputs must have compatible types"));
                     }
                 }
+                if op.op == Op::Dot
+                    && self.program.nodes[ids[0]].ty != self.program.nodes[ids[1]].ty
+                {
+                    return Err(self.err(span, "dot requires two vectors of the same size"));
+                }
                 if matches!(op.op, Op::Sqrt | Op::Log)
                     && let Some(v) = self.constant_scalar(ids[0])
                     && (v < 0. || (op.op == Op::Log && v == 0.))
@@ -639,10 +679,10 @@ impl<'a> Compiler<'a> {
                 if op.op == Op::Footprint
                     && !matches!(
                         self.program.nodes[ids[0]].ty,
-                        Type::Float | Type::Int | Type::Vec2
+                        Type::Float | Type::Int | Type::Vec2 | Type::Vec3
                     )
                 {
-                    return Err(self.err(span, "footprint requires a scalar or vec2 field"));
+                    return Err(self.err(span, "footprint requires a scalar or vector field"));
                 }
                 let mut ty = match op.result {
                     ReturnType::Exact(ty) => ty,
@@ -736,10 +776,16 @@ impl<'a> Compiler<'a> {
                 let y = self.push(NodeKind::Builtin(Op::Y), vec![id], Type::Float, span)?;
                 (x, y, self.literal(Value::float(0.), span)?)
             }
+            Type::Vec3 => {
+                let x = self.push(NodeKind::Builtin(Op::X), vec![id], Type::Float, span)?;
+                let y = self.push(NodeKind::Builtin(Op::Y), vec![id], Type::Float, span)?;
+                let z = self.push(NodeKind::Builtin(Op::Z), vec![id], Type::Float, span)?;
+                (x, y, z)
+            }
             _ => {
                 return Err(self.err(
                     span,
-                    "outputs must be colors, numbers, or vec2; booleans need select()",
+                    "outputs must be colors, numbers, or vec2/vec3 vectors; booleans need select()",
                 ));
             }
         };
@@ -750,85 +796,6 @@ impl<'a> Compiler<'a> {
             Type::Color,
             span,
         )
-    }
-    // The tangent-space normal of a height field: central differences one sample
-    // apart (or a small fixed step for point samples), +Y up the image.
-    fn surface_normal(&mut self, height: usize, span: Span) -> Result<usize, Diagnostic> {
-        let step = 0.001 * self.program.viewbox[2].min(self.program.viewbox[3]);
-        let mut locals = BTreeMap::from([("height".to_string(), height)]);
-        let lines = [
-            ("s", format!("select(pixel_size() > 0.0, pixel_size(), {step:e})")),
-            ("hx", "(sample_at(height, p + vec2(s, 0.0)) - sample_at(height, p - vec2(s, 0.0))) / (2.0 * s)".into()),
-            ("hy", "(sample_at(height, p + vec2(0.0, s)) - sample_at(height, p - vec2(0.0, s))) / (2.0 * s)".into()),
-            // A function evaluates each slope once (see `compile`).
-            ("normal", format!("{NORMAL_HELPER}(hx, hy)")),
-        ];
-        let mut id = height;
-        for (name, source) in lines {
-            let mut expr = crate::language::parse_expression(&source)
-                .expect("normal template is valid syntax");
-            respan(&mut expr, span);
-            id = self.expr(&expr, &locals)?;
-            locals.insert(name.into(), id);
-        }
-        Ok(id)
-    }
-    fn material(&mut self, block: &MaterialBlock) -> Result<(), Diagnostic> {
-        let mut channels = BTreeMap::new();
-        let mut height = None;
-        for decl in &block.channels {
-            let Some(channel) = Channel::from_name(&decl.name) else {
-                return Err(self.err(
-                    decl.span,
-                    format!(
-                        "unknown material channel '{}'; expected albedo, height, roughness, metallic, occlusion, or emissive",
-                        decl.name
-                    ),
-                ));
-            };
-            if channel == Channel::Normal {
-                return Err(self.err(
-                    decl.span,
-                    "the normal is derived from height; assign height instead",
-                ));
-            }
-            if channels.contains_key(&channel) {
-                return Err(self.err(decl.span, format!("duplicate material channel '{channel}'")));
-            }
-            let id = self.expr(&decl.expr, &BTreeMap::new())?;
-            if !compatible(self.program.nodes[id].ty, channel.ty()) {
-                return Err(self.err(
-                    decl.expr.span,
-                    format!("material channel '{channel}' must be {}", channel.ty()),
-                ));
-            }
-            if channel == Channel::Height {
-                height = Some(id);
-            }
-            let id = if channel.ty() == Type::Color {
-                id
-            } else {
-                self.data_color(id, decl.expr.span)?
-            };
-            channels.insert(channel, id);
-        }
-        if !channels.contains_key(&Channel::Albedo) {
-            return Err(self.err(block.span, "material requires an albedo channel"));
-        }
-        if let Some(height) = height {
-            let normal = self.surface_normal(height, block.span)?;
-            channels.insert(Channel::Normal, normal);
-        }
-        for (channel, id) in &channels {
-            self.program.outputs.insert(channel.output_name(), *id);
-            if channel.kind() == OutputKind::Data {
-                self.program.data_outputs.insert(channel.output_name());
-            }
-        }
-        self.program.material = Some(Material {
-            channels: channels.into_keys().collect(),
-        });
-        Ok(())
     }
     fn constant_scalar(&self, id: usize) -> Option<f32> {
         let node = &self.program.nodes[id];
@@ -895,6 +862,7 @@ impl<'a> Compiler<'a> {
                 ArgType::Exact(ty) => compatible(actual, ty),
                 ArgType::Numeric => actual != Type::Bool,
                 ArgType::Any => true,
+                ArgType::Vector => matches!(actual, Type::Vec2 | Type::Vec3),
             };
             if !valid {
                 return Err(self.err(
@@ -1052,10 +1020,7 @@ pub fn parse_color(text: &str) -> Result<Value, String> {
 pub fn compile(doc: &Document) -> Result<Program, Diagnostic> {
     // A derived material normal encodes its slopes in a function, so the slopes are
     // values computed once rather than expressions counted at every use.
-    let derives_normal = doc
-        .material
-        .as_ref()
-        .is_some_and(|m| m.channels.iter().any(|c| c.name == "height"));
+    let derives_normal = doc.material.is_some() || !doc.materials.is_empty();
     if derives_normal && !doc.functions.iter().any(|f| f.name == NORMAL_HELPER) {
         let source = format!(
             "{}\nfn {NORMAL_HELPER}(hx: float, hy: float) -> color {{ let m = sqrt(hx*hx + hy*hy + 1.0); return rgba(0.5 - 0.5*hx/m, 0.5 + 0.5*hy/m, 0.5 + 0.5/m); }}\n",
@@ -1175,6 +1140,8 @@ pub fn compile(doc: &Document) -> Result<Program, Diagnostic> {
             data_outputs: BTreeSet::new(),
             tile: doc.tile.is_some(),
             material: None,
+            materials: BTreeMap::new(),
+            rasters: doc.rasters.iter().map(|(n, _)| n.clone()).collect(),
             parameters: vec![],
             named_nodes: BTreeMap::new(),
             viewbox: doc.viewbox,
@@ -1188,6 +1155,7 @@ pub fn compile(doc: &Document) -> Result<Program, Diagnostic> {
         depth: 0,
         functions: BTreeMap::new(),
         active_functions: BTreeSet::new(),
+        active_layers: vec![],
         instruction_count: 0,
     };
     for param in &doc.parameters {
@@ -1264,6 +1232,9 @@ pub fn compile(doc: &Document) -> Result<Program, Diagnostic> {
     if let Some(block) = &doc.material {
         c.material(block)?;
     }
+    c.named_materials()?;
+    c.validate_layers()?;
+    c.rasters()?;
     // Validate even unused function definitions, including control flow and bounds.
     for function in &doc.functions {
         c.compile_function(&function.name, function.span)?;
@@ -1331,7 +1302,9 @@ pub fn compile(doc: &Document) -> Result<Program, Diagnostic> {
         .map(|id| costs[*id])
         .max()
         .unwrap_or(0);
-    Ok(c.program)
+    let mut program = c.program;
+    optimize::optimize(&mut program);
+    Ok(program)
 }
 
 /// Evaluate the restricted literal/constructor grammar used by parameter defaults.
@@ -1385,6 +1358,17 @@ pub fn constant_expression(e: &Expr) -> Result<Value, String> {
             }
             Ok(Value::vec2(a.data[0], b.data[0]))
         }
+        ExprKind::Call(name, args) if name == "vec3" => {
+            let values = constant_arguments(
+                args,
+                &["x", "y", "z"],
+                &[None, Some(Value::float(0.)), Some(Value::float(0.))],
+            )?;
+            if values.iter().any(|v| !matches!(v.ty, Type::Int | Type::Float)) {
+                return Err("vec3 requires scalar constants".into());
+            }
+            Ok(Value::vec3(values[0].data[0], values[1].data[0], values[2].data[0]))
+        }
         ExprKind::Call(name, args) if name == "rgba" => {
             let v = constant_arguments(
                 args,
@@ -1401,7 +1385,10 @@ pub fn constant_expression(e: &Expr) -> Result<Value, String> {
                 v.get(3).map_or(1., |x| x.data[0]),
             ))
         }
-        _ => Err("parameter defaults must be literals, vec2(), rgba(), or srgb() constants".into()),
+        _ => Err(
+            "parameter defaults must be literals, vec2(), vec3(), rgba(), or srgb() constants"
+                .into(),
+        ),
     }
 }
 
@@ -1458,6 +1445,10 @@ fn placeholder(ty: Type, span: Span) -> Expr {
             Box::new(zero()),
         )),
         Type::Vec2 => make(ExprKind::Name("p".into())),
+        Type::Vec3 => make(ExprKind::Call(
+            "vec3".into(),
+            vec![arg(time()), arg(zero()), arg(zero())],
+        )),
         Type::Color => make(ExprKind::Call(
             "rgba".into(),
             vec![arg(time()), arg(zero()), arg(zero())],

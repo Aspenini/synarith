@@ -59,14 +59,26 @@ fn reachability_prunes_other_outputs_and_retains_structured_loops() {
 
 #[test]
 fn schedule_memory_is_bounded_independently_of_work_per_sample() {
-    let mut source = String::from("syar 1;let base=rgba(0.1,0.2,0.3);let extra=rgba(0.2,0.3,0.4);");
-    let mut last = "base".to_owned();
-    for i in 0..88 {
-        source.push_str(&format!("let v{i}=sin({last});"));
-        last = format!("v{i}");
+    // Four long chains feed one sum; every output reads that sum, so each output's
+    // block schedules all of them. Outputs differ (identical expressions would be
+    // merged by common-subexpression elimination) while the graph stays small.
+    let mut source = String::from("syar 1;");
+    for c in 0..4 {
+        source.push_str(&format!("let c{c}v0=rgba(0.{c}1,0.2,0.3);"));
+        for i in 1..80 {
+            source.push_str(&format!("let c{c}v{i}=sin(c{c}v{});", i - 1));
+        }
     }
-    for i in 0..3000 {
-        source.push_str(&format!("output o{i}={last}+extra;"));
+    source.push_str("let total=(c0v79+c1v79)+(c2v79+c3v79);");
+    let mut n = 0;
+    for c in 0..4 {
+        for i in 0..80 {
+            for op in ["total+{v}", "total-{v}", "total*{v}", "min(total,{v})", "max(total,{v})"] {
+                let expr = op.replace("{v}", &format!("c{c}v{i}"));
+                source.push_str(&format!("output o{n}={expr};"));
+                n += 1;
+            }
+        }
     }
     let p = program(&source);
     assert!(

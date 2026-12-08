@@ -190,6 +190,18 @@ pub enum Op {
     Mask,
     /// `opacity(color, amount)` — clamp opacity and multiply premultiplied color.
     Opacity,
+    /// `vec3(x, y, z)` — a three-component vector.
+    Vec3,
+    /// `z(value)` — vector Z component.
+    Z,
+    /// `xy(value)` — the X and Y components of a vec3.
+    Xy,
+    /// `xz(value)` — the X and Z components of a vec3.
+    Xz,
+    /// `cross(a, b)` — cross product of two vec3 values.
+    Cross,
+    /// `sample_raster(raster, coordinates)` — bilinear sample of a host-supplied raster.
+    SampleRaster,
 }
 /// Type constraint applied to one operation input.
 #[derive(Clone, Copy, Debug)]
@@ -200,6 +212,8 @@ pub enum ArgType {
     Numeric,
     /// Accepts any language value type.
     Any,
+    /// Accepts `vec2` or `vec3`.
+    Vector,
 }
 /// A typed constant used when an optional operation argument is omitted.
 #[derive(Clone, Copy, Debug)]
@@ -254,6 +268,20 @@ fn v(name: &'static str) -> Input {
     Input {
         name,
         ty: ArgType::Exact(Type::Vec2),
+        default: None,
+    }
+}
+fn v3(name: &'static str) -> Input {
+    Input {
+        name,
+        ty: ArgType::Exact(Type::Vec3),
+        default: None,
+    }
+}
+fn vector(name: &'static str) -> Input {
+    Input {
+        name,
+        ty: ArgType::Vector,
         default: None,
     }
 }
@@ -401,7 +429,7 @@ pub fn operations() -> Vec<Operation> {
         "x",
         "Math",
         "Vector X component.",
-        [v("value")],
+        [vector("value")],
         R(Type::Float)
     );
     add!(
@@ -409,7 +437,7 @@ pub fn operations() -> Vec<Operation> {
         "y",
         "Math",
         "Vector Y component.",
-        [v("value")],
+        [vector("value")],
         R(Type::Float)
     );
     for (op, name) in [
@@ -525,15 +553,15 @@ pub fn operations() -> Vec<Operation> {
         "length",
         "Math",
         "Vector length.",
-        [v("value")],
+        [vector("value")],
         R(Type::Float)
     );
     add!(
         Dot,
         "dot",
         "Math",
-        "Dot product.",
-        [v("a"), v("b")],
+        "Dot product of two vectors of the same size.",
+        [vector("a"), vector("b")],
         R(Type::Float)
     );
     add!(
@@ -541,8 +569,8 @@ pub fn operations() -> Vec<Operation> {
         "normalize",
         "Math",
         "Unit vector; zero stays zero.",
-        [v("value")],
-        R(Type::Vec2)
+        [vector("value")],
+        I(0)
     );
     add!(
         Atan2,
@@ -608,18 +636,78 @@ pub fn operations() -> Vec<Operation> {
         [c("color"), f("amount")],
         R(Type::Color)
     );
+    add!(
+        Vec3,
+        "vec3",
+        "Constructors",
+        "A three-component vector.",
+        [f("x"), fd("y", 0.), fd("z", 0.)],
+        R(Type::Vec3)
+    );
+    add!(
+        Z,
+        "z",
+        "Math",
+        "Vector Z component.",
+        [v3("value")],
+        R(Type::Float)
+    );
+    add!(
+        Xy,
+        "xy",
+        "Math",
+        "The X and Y components of a vec3.",
+        [v3("value")],
+        R(Type::Vec2)
+    );
+    add!(
+        Xz,
+        "xz",
+        "Math",
+        "The X and Z components of a vec3.",
+        [v3("value")],
+        R(Type::Vec2)
+    );
+    add!(
+        Cross,
+        "cross",
+        "Math",
+        "Cross product of two vec3 values.",
+        [v3("a"), v3("b")],
+        R(Type::Vec3)
+    );
+    add!(
+        SampleRaster,
+        "sample_raster",
+        "Sampling",
+        "Bilinear sample of a host-supplied raster declared with `raster NAME;`, at document coordinates. CPU only.",
+        [
+            Input {
+                name: "raster",
+                ty: ArgType::Exact(Type::Int),
+                default: None
+            },
+            v("coordinates")
+        ],
+        R(Type::Color)
+    );
     ops
 }
 /// Find a language operation by function name; returns `None` if unknown.
 pub fn operation(name: &str) -> Option<Operation> {
-    operations().into_iter().find(|op| op.name == name)
+    catalog().iter().find(|op| op.name == name).cloned()
+}
+fn catalog() -> &'static [Operation] {
+    static CATALOG: std::sync::OnceLock<Vec<Operation>> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(operations)
 }
 /// Look up the catalog entry for an operation identifier.
 ///
 /// Every [`Op`] has a corresponding entry; missing entries indicate a registry bug.
 pub fn operation_for(op: Op) -> Operation {
-    operations()
-        .into_iter()
+    catalog()
+        .iter()
         .find(|entry| entry.op == op)
+        .cloned()
         .unwrap()
 }

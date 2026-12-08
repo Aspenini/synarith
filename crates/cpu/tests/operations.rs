@@ -4,6 +4,7 @@ use synarith_cpu::*;
 #[test]
 fn every_registered_operation_executes_on_cpu() {
     for op in operations() {
+        let raster = op.name == "sample_raster";
         let input = |arg: &Input| match arg.default {
             Some(d) => match d.ty {
                 Type::Bool => {
@@ -21,7 +22,9 @@ fn every_registered_operation_executes_on_cpu() {
                 _ => format!("{}", d.data[0]),
             },
             None => match arg.ty {
-                ArgType::Exact(Type::Vec2) => "p".into(),
+                _ if raster && arg.name == "raster" => "img".into(),
+                ArgType::Exact(Type::Vec2) | ArgType::Vector => "p".into(),
+                ArgType::Exact(Type::Vec3) => "vec3(x(p),y(p),0.5)+vec3(0.1,0.2,0.3)".into(),
                 ArgType::Exact(Type::Color) => "rgba(0.3,0.6,0.8,0.7)".into(),
                 ArgType::Exact(Type::Bool) => "true".into(),
                 _ => "0.3".into(),
@@ -32,15 +35,26 @@ fn every_registered_operation_executes_on_cpu() {
             op.name,
             op.inputs.iter().map(input).collect::<Vec<_>>().join(",")
         );
-        let expression = match op.result {
+        let result = match op.result {
+            ReturnType::Input(i) => match op.inputs[i].ty {
+                ArgType::Exact(t) => ReturnType::Exact(t),
+                ArgType::Vector => ReturnType::Exact(Type::Vec2),
+                _ => ReturnType::Exact(Type::Float),
+            },
+            r => r,
+        };
+        let expression = match result {
             ReturnType::Exact(Type::Color) => expression,
             ReturnType::Exact(Type::Vec2) => format!("rgba(x({expression}),y({expression}),0.2)"),
+            ReturnType::Exact(Type::Vec3) => {
+                format!("rgba(x({expression}),y({expression}),z({expression}))")
+            }
             ReturnType::Exact(Type::Bool) => {
                 format!("select({expression},rgba(1,1,1),rgba(0,0,0))")
             }
             _ => format!("mix(rgba(0,0,0),rgba(1,1,1),{expression})"),
         };
-        let source = format!("syar 1;output main = {expression};");
+        let source = format!("syar 1;raster img;output main = {expression};");
         let program =
             compile(&parse(&source).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", op.name));
         let options = RenderOptions {

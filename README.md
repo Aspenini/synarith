@@ -154,6 +154,20 @@ syar material examples/brick-material.syar -o brick --size 2048
 
 writes `albedo.png`, `normal.png`, `height.png` (16-bit), `roughness.png`, `occlusion.png` and a `material.json` with the height range. Ordinary outputs can also be numbers or vectors (`output mask = ...;`); these are stored as linear data rather than sRGB color.
 
+## Layers, named materials, and the full PBR set
+
+Materials can stack `layer` blocks (with `mask`, `height_blend`, and per-channel `blend` modes) and read the channel underneath as `below_roughness` and so on. The standard library ships generator layers (bricks, wood planks, concrete, asphalt, gravel, rock, metal, soil, mud, leaves, plaster) and weathering layers (wet, moss, dirt, rust). A document can hold several `material NAME { ... }` blocks; pass `--material NAME` to the CLI or set `RenderOptions::material`. Beyond the core channels a material can set opacity, specular, transmission, IOR, clearcoat and clearcoat roughness, and subsurface weight, color, and radius; `syar inspect` lists them, and the format guide has the full table.
+
+## Regions and streaming
+
+Documents are evaluated at points, not only on pixel grids. `FieldEvaluator` evaluates any output at arbitrary points and on `TexelLattice` tiles. A lattice derives every texel position from integer indices in double precision, so overlapping tiles agree bit-for-bit and a host can stream any region at any level without seams. `render_material_tile` renders a padded material tile; the derived normal needs one texel of padding. The uniform `detail` (default 1) lets documents drop fine work at coarse levels. Hosts provide rasters to `raster NAME;` slots for `sample_raster` (CPU only). Synarith has no streaming policy of its own: the host decides which tiles to request, how long to keep them, and how much to spend.
+
+The compiler shares common subexpressions, folds constants exactly, removes unreachable work per output, and can specialize parameters (`Program::specialize`). `Program::dependencies(output)` and `outputs_using_parameter(i)` tell an editor what to regenerate after an edit; `syar inspect` prints them as JSON.
+
+## Height fields
+
+Synarith is two-dimensional: every field is a function of the document position `p`. A height field is an ordinary data output (`output height = ...;`), so a host that wants terrain evaluates it on a `TexelLattice` and builds its own mesh. `carve`, `flatten`, and `polyline` in the standard library cut channels and level paths into a height.
+
 ## Documentation
 
 The API reference, format guide, CLI manual, and examples live in Rust doc comments beside the code. Generate the searchable HTML reference with:
@@ -180,6 +194,6 @@ Tests execute all registered operations and bundled examples on CPU and compare 
 
 The benchmark reports preparation time, paired serial point-evaluation times for the recursive reference and prepared CPU paths, and median parallel render times after warmup. Cases cover noise, paths, warps, and a shared iterative algorithm. Sharing can remove repeated computation, and timings depend on the document and machine. GPU tests allow a maximum absolute difference of 0.004 per linear RGBA component in representative cases. Windows tests have executed on an NVIDIA GeForce RTX 5090 through Vulkan; Linux/macOS verification runs in CI.
 
-The initial implementation deliberately excludes raster imports, external executable code, recursion, external includes, web delivery, keyframe tracks, audio, and video encoders. Ellipse distance is an approximation, `bezier` uses 64 segments, and `path` has a bounded tolerance-based tessellation. These source-library algorithms describe continuous fields within practical finite precision.
+Synarith deliberately excludes external executable code, recursion, external includes, web delivery, keyframe tracks, audio, and video encoders. Ellipse distance is an approximation, `bezier` uses 64 segments, and `path` has a bounded tolerance-based tessellation. These source-library algorithms describe continuous fields within practical finite precision. Rasters are supplied by the host at run time and are CPU-only. See [docs/status.md](docs/status.md) for current capabilities and known limitations.
 
 Licensed under MIT OR Apache-2.0.
