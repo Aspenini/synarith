@@ -395,11 +395,8 @@ impl CpuProgram {
         if let Some(view) = options.precise_viewport {
             return self.render_precise(program, options, region, &parameters, view);
         }
-        let evaluator = batch::BatchEvaluator::new(
-            program,
-            options.uniforms(program, &parameters),
-            &self.plan,
-        );
+        let evaluator =
+            batch::BatchEvaluator::new(program, options.uniforms(program, &parameters), &self.plan);
         let mut pixels = Vec::new();
         let len = region.width as usize * region.height as usize;
         pixels
@@ -657,15 +654,15 @@ mod evaluation;
 mod material;
 mod raster;
 mod region;
-pub use raster::{Raster, Rasters};
-pub use region::*;
 /// Full-context f64 CPU evaluator; see [`ContextEvaluator`].
 pub use evaluation::double::ContextEvaluator as ContextEvaluator64;
-/// Sample context of an f64 evaluation; see [`Sample`].
-pub use evaluation::double::Sample as Sample64;
-pub use evaluation::single::{ContextEvaluator, Sample};
 /// CPU evaluator with f64 intermediate arithmetic for precise camera rendering.
 /// Source constants and parameter values retain their compiled f32 values.
 pub use evaluation::double::Evaluator as Evaluator64;
+/// Sample context of an f64 evaluation; see [`Sample`].
+pub use evaluation::double::Sample as Sample64;
+pub use evaluation::single::{ContextEvaluator, Sample};
 pub use evaluation::single::{Evaluator, hash, hash2};
 pub use material::*;
+pub use raster::{Raster, Rasters};
+pub use region::*;

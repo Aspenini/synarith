@@ -38,7 +38,11 @@ fn vector_operations_follow_their_dimension() {
         assert!((c - 1.).abs() < 1e-6, "{v:?}");
     }
     let v = sample(&p, "c", [0., 0.], 0., &[], None, 0.).unwrap();
-    assert!(v.data[..3].iter().all(|c| (c - 0.).abs() < 1e-6 || (c - 1.).abs() < 1e-6));
+    assert!(
+        v.data[..3]
+            .iter()
+            .all(|c| (c - 0.).abs() < 1e-6 || (c - 1.).abs() < 1e-6)
+    );
     assert!((v.data[1] - 1.).abs() < 1e-6 && (v.data[2] - 1.).abs() < 1e-6);
 }
 
@@ -78,7 +82,10 @@ fn layers_composite_with_masks_modes_and_height() {
     assert!((at(Channel::Roughness)[0] - roughness).abs() < 1e-6);
     // Bumps stand 0.5 above the surface with a 0.1 blend width: fully shown.
     let albedo = at(Channel::Albedo);
-    assert!((albedo[2] - 1.).abs() < 1e-6 && albedo[0].abs() < 1e-6, "{albedo:?}");
+    assert!(
+        (albedo[2] - 1.).abs() < 1e-6 && albedo[0].abs() < 1e-6,
+        "{albedo:?}"
+    );
     assert!((at(Channel::Height)[0] - 0.5).abs() < 1e-6);
     // `below_roughness` read the composited roughness under the layer.
     assert!((at(Channel::Metallic)[0] - roughness).abs() < 1e-6);
@@ -87,12 +94,18 @@ fn layers_composite_with_masks_modes_and_height() {
 #[test]
 fn layer_errors_are_diagnosed() {
     for (source, expected) in [
-        ("syar 1;material{albedo=rgba(1,1,1);layer nope();}", "unknown layer"),
+        (
+            "syar 1;material{albedo=rgba(1,1,1);layer nope();}",
+            "unknown layer",
+        ),
         (
             "syar 1;layer a(){albedo=rgba(1,1,1);layer a();}material{albedo=rgba(1,1,1);layer a();}",
             "recursive layer",
         ),
-        ("syar 1;material{albedo=rgba(1,1,1);mask=1;}", "belongs in a layer"),
+        (
+            "syar 1;material{albedo=rgba(1,1,1);mask=1;}",
+            "belongs in a layer",
+        ),
         (
             "syar 1;layer a(){albedo=rgba(1,1,1);blend albedo=burn;}material{albedo=rgba(1,1,1);layer a();}",
             "unknown blend mode",
@@ -116,15 +129,28 @@ fn named_materials_render_by_name() {
         ..options()
     };
     let pixels = render_material(&p, &options, options.full_region()).unwrap();
-    assert!(pixels.scalar(Channel::Metallic).unwrap().iter().all(|v| *v == 1.));
+    assert!(
+        pixels
+            .scalar(Channel::Metallic)
+            .unwrap()
+            .iter()
+            .all(|v| *v == 1.)
+    );
     let normal = pixels.rgba(Channel::Normal).unwrap()[0];
-    assert!(normal[0] < 0.5, "analytic slope tilts the normal: {normal:?}");
-    let brick = render_material(&p, &RenderOptions::default(), Region {
-        x: 0,
-        y: 0,
-        width: 2,
-        height: 2,
-    })
+    assert!(
+        normal[0] < 0.5,
+        "analytic slope tilts the normal: {normal:?}"
+    );
+    let brick = render_material(
+        &p,
+        &RenderOptions::default(),
+        Region {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        },
+    )
     .unwrap();
     let ior = brick.channel_rgba8(Channel::Ior).unwrap();
     assert_eq!(ior[0], (0.3f32 * 255. + 0.5) as u8);
@@ -191,9 +217,7 @@ fn lattice_tiles_agree_bit_for_bit_where_they_overlap() {
             Point::planar(p, 1. / 64.)
         })
         .collect();
-    let values = field
-        .evaluate(&p, &options, &points)
-        .unwrap();
+    let values = field.evaluate(&p, &options, &points).unwrap();
     assert_eq!(pixels.planes[0], values);
     assert_eq!(pixels.interior(0), values);
 }
@@ -239,7 +263,9 @@ fn material_tiles_join_without_normal_seams() {
 
 #[test]
 fn rasters_sample_bilinearly_and_missing_slots_are_transparent() {
-    let p = program("syar 1;raster photo;raster other;output main=sample_raster(photo,p);output none=sample_raster(other,p);");
+    let p = program(
+        "syar 1;raster photo;raster other;output main=sample_raster(photo,p);output none=sample_raster(other,p);",
+    );
     assert_eq!(p.rasters, ["photo", "other"]);
     let raster = Raster::new(
         2,
@@ -287,7 +313,11 @@ fn optimizer_folds_constants_and_shares_subexpressions() {
             .count()
     };
     assert_eq!(scheduled(&p, Op::Sin), 1);
-    let plan = |p: &Program| ExecutionPlan::for_output(p, "main").unwrap().instruction_count;
+    let plan = |p: &Program| {
+        ExecutionPlan::for_output(p, "main")
+            .unwrap()
+            .instruction_count
+    };
     let v = sample(&p, "main", [0.3, 0.], 0., &p.defaults(), None, 0.).unwrap();
     assert!((v.data[1] - 1.).abs() < 1e-6);
     // Specialization folds a fixed parameter and keeps results identical.

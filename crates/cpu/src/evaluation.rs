@@ -227,7 +227,10 @@ macro_rules! evaluator {
                 let dx = self.eval_with(id, s.at([p[0] + fp, p[1]]), 0., locals, plan);
                 let dy = self.eval_with(id, s.at([p[0], p[1] + fp]), 0., locals, plan);
                 let distance = |a: Pixel| {
-                    (0..n).map(|i| (a[i] - center[i]) * (a[i] - center[i])).sum::<$scalar>().sqrt()
+                    (0..n)
+                        .map(|i| (a[i] - center[i]) * (a[i] - center[i]))
+                        .sum::<$scalar>()
+                        .sqrt()
                 };
                 distance(dx).max(distance(dy))
             }
@@ -372,12 +375,32 @@ macro_rules! evaluator {
                                 return splat(self.footprint(src, s, fp, locals, plan));
                             }
                             let p = s.p;
-                            let dx = self.eval_with(src, s.at([p[0] + fp * 0.5, p[1]]), 0., locals, plan)
-                                [0]
-                                - self.eval_with(src, s.at([p[0] - fp * 0.5, p[1]]), 0., locals, plan)[0];
-                            let dy = self.eval_with(src, s.at([p[0], p[1] + fp * 0.5]), 0., locals, plan)
-                                [0]
-                                - self.eval_with(src, s.at([p[0], p[1] - fp * 0.5]), 0., locals, plan)[0];
+                            let dx = self.eval_with(
+                                src,
+                                s.at([p[0] + fp * 0.5, p[1]]),
+                                0.,
+                                locals,
+                                plan,
+                            )[0] - self.eval_with(
+                                src,
+                                s.at([p[0] - fp * 0.5, p[1]]),
+                                0.,
+                                locals,
+                                plan,
+                            )[0];
+                            let dy = self.eval_with(
+                                src,
+                                s.at([p[0], p[1] + fp * 0.5]),
+                                0.,
+                                locals,
+                                plan,
+                            )[0] - self.eval_with(
+                                src,
+                                s.at([p[0], p[1] - fp * 0.5]),
+                                0.,
+                                locals,
+                                plan,
+                            )[0];
                             return splat(dx.abs() + dy.abs());
                         }
                         let n = dims(self.program.nodes[node.inputs[0]].ty);

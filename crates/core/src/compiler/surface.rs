@@ -33,10 +33,7 @@ impl Compiler<'_> {
         let doc = self.doc;
         for asset in &doc.materials {
             if self.program.materials.contains_key(&asset.name) {
-                return Err(self.err(
-                    asset.span,
-                    format!("duplicate material '{}'", asset.name),
-                ));
+                return Err(self.err(asset.span, format!("duplicate material '{}'", asset.name)));
             }
             self.compile_material(&asset.name, &asset.items, asset.span)?;
         }
@@ -181,9 +178,10 @@ impl Compiler<'_> {
                 }
             }
             if let Some(extras) = extras.as_deref()
-                && let Some(mask) = extras.mask {
-                    scope.insert("mask".into(), mask);
-                }
+                && let Some(mask) = extras.mask
+            {
+                scope.insert("mask".into(), mask);
+            }
             match item {
                 BlockItem::Let(d) => {
                     if reserved(&d.name) || locals.contains_key(&d.name) {
@@ -197,10 +195,9 @@ impl Compiler<'_> {
                 }
                 BlockItem::Assign(d) => {
                     if !assigned.insert(d.name.clone()) {
-                        return Err(self.err(
-                            d.span,
-                            format!("duplicate material channel '{}'", d.name),
-                        ));
+                        return Err(
+                            self.err(d.span, format!("duplicate material channel '{}'", d.name))
+                        );
                     }
                     let layer_property = matches!(d.name.as_str(), "mask" | "height_blend");
                     if layer_property {
@@ -212,7 +209,9 @@ impl Compiler<'_> {
                         };
                         let id = self.expr(&d.expr, &scope)?;
                         if !compatible(self.program.nodes[id].ty, Type::Float) {
-                            return Err(self.err(d.expr.span, format!("'{}' must be float", d.name)));
+                            return Err(
+                                self.err(d.expr.span, format!("'{}' must be float", d.name))
+                            );
                         }
                         if d.name == "mask" {
                             extras.mask = Some(id);
@@ -438,16 +437,15 @@ impl Compiler<'_> {
                         overlay("green"),
                         overlay("blue")
                     ),
-                    Type::Float => "mix(b, select(b < 0.5, 2.0 * b * l, 1.0 - 2.0 * (1.0 - b) * (1.0 - l)), w)".to_string(),
+                    Type::Float => {
+                        "mix(b, select(b < 0.5, 2.0 * b * l, 1.0 - 2.0 * (1.0 - b) * (1.0 - l)), w)"
+                            .to_string()
+                    }
                     _ => return Err(self.err(span, "overlay is not defined for slope")),
                 },
                 _ => unreachable!("modes are checked"),
             };
-            let id = self.template(
-                &source,
-                &[("b", bottom), ("l", top), ("w", weight)],
-                span,
-            )?;
+            let id = self.template(&source, &[("b", bottom), ("l", top), ("w", weight)], span)?;
             env.insert(name, id);
         }
         Ok(())

@@ -307,7 +307,10 @@ impl Renderer {
         }
         self.precise = options.precise_viewport.is_some();
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-        if !self.precise && self.gpu.is_some() && !self.cpu_only(std::slice::from_ref(&options.output)) {
+        if !self.precise
+            && self.gpu.is_some()
+            && !self.cpu_only(std::slice::from_ref(&options.output))
+        {
             match self.gpu_region(options, region) {
                 Ok(pixels) => return Ok(pixels),
                 Err(reason) => {

@@ -12,7 +12,8 @@ fn standard_layers_render_physical_values() {
             "syar 1;use std;material{{albedo=rgba(0.5,0.5,0.5);roughness=0.5;height=0;occlusion=0.8;layer {}();}}",
             layer.name
         );
-        let program = compile(&parse(&source).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", layer.name));
+        let program =
+            compile(&parse(&source).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", layer.name));
         let options = RenderOptions {
             width: 6,
             height: 6,
@@ -24,7 +25,11 @@ fn standard_layers_render_physical_values() {
         for (channel, data) in &pixels.channels {
             match data {
                 ChannelData::Rgba(p) => {
-                    assert!(p.iter().flatten().all(|v| v.is_finite() && *v >= -1e-6), "{} {channel}", layer.name)
+                    assert!(
+                        p.iter().flatten().all(|v| v.is_finite() && *v >= -1e-6),
+                        "{} {channel}",
+                        layer.name
+                    )
                 }
                 ChannelData::Scalar(v) => {
                     assert!(v.iter().all(|v| v.is_finite()), "{} {channel}", layer.name);

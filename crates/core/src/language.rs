@@ -890,7 +890,8 @@ impl<'a> Parser<'a> {
         while !self.eat("}") {
             let start = self.token().span.start;
             let word = self.ident()?;
-            let next_is = |p: &Self, symbol: &str| p.token().kind == TokenKind::Symbol(symbol.into());
+            let next_is =
+                |p: &Self, symbol: &str| p.token().kind == TokenKind::Symbol(symbol.into());
             let end = |p: &Self| p.tokens[p.index - 1].span.end;
             let item = if next_is(self, "=") {
                 self.take();
@@ -899,7 +900,10 @@ impl<'a> Parser<'a> {
                 BlockItem::Assign(Declaration {
                     name: word,
                     expr,
-                    span: Span { start, end: end(self) },
+                    span: Span {
+                        start,
+                        end: end(self),
+                    },
                 })
             } else {
                 match word.as_str() {
@@ -917,7 +921,10 @@ impl<'a> Parser<'a> {
                         BlockItem::Layer {
                             name,
                             args,
-                            span: Span { start, end: end(self) },
+                            span: Span {
+                                start,
+                                end: end(self),
+                            },
                         }
                     }
                     "blend" => {
@@ -928,7 +935,10 @@ impl<'a> Parser<'a> {
                         BlockItem::Blend {
                             channel,
                             mode,
-                            span: Span { start, end: end(self) },
+                            span: Span {
+                                start,
+                                end: end(self),
+                            },
                         }
                     }
                     _ => {

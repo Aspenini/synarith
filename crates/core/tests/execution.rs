@@ -73,7 +73,13 @@ fn schedule_memory_is_bounded_independently_of_work_per_sample() {
     let mut n = 0;
     for c in 0..4 {
         for i in 0..80 {
-            for op in ["total+{v}", "total-{v}", "total*{v}", "min(total,{v})", "max(total,{v})"] {
+            for op in [
+                "total+{v}",
+                "total-{v}",
+                "total*{v}",
+                "min(total,{v})",
+                "max(total,{v})",
+            ] {
                 let expr = op.replace("{v}", &format!("c{c}v{i}"));
                 source.push_str(&format!("output o{n}={expr};"));
                 n += 1;

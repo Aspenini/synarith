@@ -131,7 +131,11 @@ impl Program {
     pub fn outputs_using_parameter(&self, parameter: usize) -> Vec<String> {
         self.outputs
             .iter()
-            .filter(|(_, id)| node_dependencies(self, **id).parameters.contains(&parameter))
+            .filter(|(_, id)| {
+                node_dependencies(self, **id)
+                    .parameters
+                    .contains(&parameter)
+            })
             .map(|(name, _)| name.clone())
             .collect()
     }

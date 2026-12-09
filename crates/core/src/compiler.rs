@@ -1364,10 +1364,17 @@ pub fn constant_expression(e: &Expr) -> Result<Value, String> {
                 &["x", "y", "z"],
                 &[None, Some(Value::float(0.)), Some(Value::float(0.))],
             )?;
-            if values.iter().any(|v| !matches!(v.ty, Type::Int | Type::Float)) {
+            if values
+                .iter()
+                .any(|v| !matches!(v.ty, Type::Int | Type::Float))
+            {
                 return Err("vec3 requires scalar constants".into());
             }
-            Ok(Value::vec3(values[0].data[0], values[1].data[0], values[2].data[0]))
+            Ok(Value::vec3(
+                values[0].data[0],
+                values[1].data[0],
+                values[2].data[0],
+            ))
         }
         ExprKind::Call(name, args) if name == "rgba" => {
             let v = constant_arguments(

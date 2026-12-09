@@ -153,7 +153,11 @@ fn run() -> Result<(), String> {
             );
             for (name, material) in &program.materials {
                 let names: Vec<_> = material.channels.iter().map(|c| c.name()).collect();
-                let label = if name.is_empty() { "material".to_string() } else { format!("material {name}") };
+                let label = if name.is_empty() {
+                    "material".to_string()
+                } else {
+                    format!("material {name}")
+                };
                 println!("{label}: {}", names.join(", "));
             }
             if !program.rasters.is_empty() {

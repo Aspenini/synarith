@@ -27,9 +27,7 @@ impl Point {
         Self { p, footprint }
     }
     fn is_finite(&self) -> bool {
-        self.p.iter().all(|v| v.is_finite())
-            && self.footprint.is_finite()
-            && self.footprint >= 0.
+        self.p.iter().all(|v| v.is_finite()) && self.footprint.is_finite() && self.footprint >= 0.
     }
 }
 
@@ -230,7 +228,8 @@ impl Tile {
         let [w, h] = self.padded_size();
         let corners = [
             self.lattice.position(self.level, x, y, [0., 0.]),
-            self.lattice.position(self.level, x + i64::from(w), y + i64::from(h), [0., 0.]),
+            self.lattice
+                .position(self.level, x + i64::from(w), y + i64::from(h), [0., 0.]),
         ];
         if !corners.iter().flatten().all(|v| v.is_finite()) {
             return Err("tile lies outside the f32 coordinate range".into());

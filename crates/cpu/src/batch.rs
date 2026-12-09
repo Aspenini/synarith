@@ -133,7 +133,11 @@ pub(crate) struct Uniforms<'a> {
 }
 
 impl<'a> BatchEvaluator<'a> {
-    pub(crate) fn new(program: &'a Program, uniforms: Uniforms<'a>, plan: &'a ExecutionPlan) -> Self {
+    pub(crate) fn new(
+        program: &'a Program,
+        uniforms: Uniforms<'a>,
+        plan: &'a ExecutionPlan,
+    ) -> Self {
         Self {
             program,
             parameters: uniforms.parameters,
@@ -464,7 +468,10 @@ impl<'a> BatchEvaluator<'a> {
                         let a = input(0);
                         let d = iw(0);
                         scalar!(|l: usize| -> f32 {
-                            (0..d).map(|c| a[c * L + l] * a[c * L + l]).sum::<f32>().sqrt()
+                            (0..d)
+                                .map(|c| a[c * L + l] * a[c * L + l])
+                                .sum::<f32>()
+                                .sqrt()
                         })
                     }
                     Dot => {
